@@ -1,0 +1,3644 @@
+//! Application state, input handling and slash commands.
+
+use crate::backend::{Backend, BackendEvent, ChatMsg, ModelSource, OllamaModel, SlotState};
+use crate::config::{Config, ModelParams, Paths, SavedModel};
+use crate::editor::LineEditor;
+use crate::engine::{GenOpts, GpuInfo};
+use crate::form::{self, Form, FormAction};
+use crate::select::{LineMeta, Pos, Selection};
+#[cfg(feature = "agent")]
+use crate::session::AgentSettings;
+use crate::session::{Message, Role, Session, SessionStore, sanitize_name};
+use crate::util::{self, now_secs};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
+use ratatui::widgets::ListState;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Input,
+    Sidebar,
+}
+
+pub enum FormPurpose {
+    Settings,
+    Load(ModelSource),
+    Edit(ModelSource),
+}
+
+pub enum PromptPurpose {
+    Pull,
+    Rename,
+    NewSession,
+}
+
+pub enum ConfirmAction {
+    DeleteSession(String),
+    ForgetModel(String),
+    ClearSession,
+}
+
+pub enum Modal {
+    Form(Form, FormPurpose),
+    Ollama {
+        sel: usize,
+    },
+    Prompt {
+        title: String,
+        hint: String,
+        editor: LineEditor,
+        purpose: PromptPurpose,
+    },
+    Confirm {
+        text: String,
+        action: ConfirmAction,
+    },
+    Help {
+        scroll: u16,
+    },
+    /// An agent wants to run a tool and the chat asks first.
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    Approve {
+        session_id: String,
+        step: u32,
+        speaker: ModelSource,
+        tool: String,
+        args: serde_json::Value,
+        desc: String,
+        /// What will happen: a diff for file changes, the command line for
+        /// commands (empty for read-only tools).
+        preview: String,
+        /// Lines scrolled down in the preview.
+        scroll: usize,
+        /// Whether "always allow" is offered (not for unsandboxed commands).
+        always_ok: bool,
+    },
+    /// Pick a saved model to add to a multiplayer chat.
+    Invite {
+        items: Vec<ModelSource>,
+        sel: usize,
+    },
+}
+
+pub struct Generation {
+    pub id: u64,
+    pub session_id: String,
+    pub msg_index: usize,
+    pub tokens: usize,
+    pub started: Instant,
+    pub first_token: Option<Instant>,
+    /// The model writing this reply.
+    pub speaker: ModelSource,
+    /// Turns still to come after this one (multiplayer).
+    pub remaining: VecDeque<ModelSource>,
+    /// Agent chats: which tool step this reply is (0 = answering a message).
+    pub agent_step: u32,
+}
+
+/// An agent tool that is running, or waiting for the user's approval.
+#[cfg_attr(not(feature = "agent"), allow(dead_code))]
+pub struct AgentWait {
+    pub session_id: String,
+    pub step: u32,
+    pub tool: String,
+    pub approving: bool,
+    speaker: ModelSource,
+    ticket: u64,
+    /// Set to stop a running command.
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// A finished tool run, sent back from its worker thread.
+#[cfg_attr(not(feature = "agent"), allow(dead_code))]
+struct AgentResult {
+    ticket: u64,
+    result: Result<String, String>,
+    /// A file change that was made (so /undo can take it back).
+    undo: Option<crate::session::UndoEntry>,
+}
+
+/// Work for an agent's tool thread.
+#[cfg(feature = "agent")]
+enum AgentJob {
+    /// A read-only tool.
+    Tool(crate::agent::ToolCall),
+    /// An approved file change.
+    Apply(Box<crate::agent::Change>, PathBuf),
+    /// An approved command.
+    Command {
+        command: String,
+        timeout: u64,
+        sandbox: bool,
+        toolchains: bool,
+    },
+}
+
+/// Multiplayer turns waiting for their model (still loading) or for the
+/// current reply to finish.
+pub struct PendingTurns {
+    pub session_id: String,
+    pub turns: VecDeque<ModelSource>,
+}
+
+/// Agent steps may always write at least this many tokens, so a tool call
+/// isn't cut off by a low "Max tokens" setting (more when the agent can
+/// write files, since a call can hold a whole file).
+const AGENT_MIN_TOKENS: i64 = 1024;
+const AGENT_MIN_TOKENS_EDIT: i64 = 4096;
+/// File changes /undo remembers per chat.
+#[cfg_attr(not(feature = "agent"), allow(dead_code))]
+const UNDO_MAX: usize = 100;
+
+/// Most models a multiplayer chat can hold.
+pub const MAX_MEMBERS: usize = 4;
+
+impl Generation {
+    pub fn tokens_per_sec(&self) -> Option<f64> {
+        let first = self.first_token?;
+        let secs = first.elapsed().as_secs_f64();
+        (secs > 0.25 && self.tokens > 1).then(|| (self.tokens - 1) as f64 / secs)
+    }
+}
+
+pub struct Pull {
+    pub model: String,
+    pub status: String,
+    pub completed: u64,
+    pub total: u64,
+}
+
+/// Screen regions recorded during rendering, used for mouse hit-testing.
+#[derive(Default)]
+pub struct HitAreas {
+    pub sessions: Rect,
+    pub models: Rect,
+    pub chat: Rect,
+    pub input: Rect,
+}
+
+/// Where the visible chat lines were drawn on the last frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ChatView {
+    /// Index (into `App::chat_meta`) of the first visible line.
+    pub start: usize,
+    /// Screen row and column of that first visible line.
+    pub y0: u16,
+    pub x0: u16,
+}
+
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
+pub enum SidebarItem {
+    Session(usize),
+    Model(ModelSource),
+}
+
+pub struct App {
+    pub cfg: Config,
+    pub paths: Paths,
+    store: SessionStore,
+    pub sessions: Vec<Session>,
+    pub current: usize,
+    pub focus: Focus,
+    pub sidebar_sel: usize,
+    pub sessions_state: ListState,
+    pub models_state: ListState,
+    pub input: LineEditor,
+    history: Vec<String>,
+    hist_pos: Option<usize>,
+    hist_draft: String,
+    /// Lines scrolled up from the bottom of the chat view.
+    pub scroll: usize,
+    pub page_height: usize,
+    pub modal: Option<Modal>,
+    pub backend: Backend,
+    rx: Receiver<BackendEvent>,
+    pub generation: Option<Generation>,
+    pub pending: Option<PendingTurns>,
+    /// GPUs the engine found (for Settings and /gpu).
+    pub gpus: Vec<GpuInfo>,
+    /// Agent chats: the tool currently running or awaiting approval.
+    pub agent_wait: Option<AgentWait>,
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    agent_tx: mpsc::Sender<AgentResult>,
+    agent_rx: Receiver<AgentResult>,
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    agent_ticket: u64,
+    /// The file change shown in the approval window.
+    #[cfg(feature = "agent")]
+    pending_change: Option<crate::agent::Change>,
+    pub ollama_models: Vec<OllamaModel>,
+    pub ollama_status: Option<String>,
+    pub pull: Option<Pull>,
+    pub flash: Option<(String, Instant)>,
+    pub sidebar_visible: bool,
+    pub hit: HitAreas,
+    pub should_quit: bool,
+    pub mouse_changed: bool,
+    pub tick: usize,
+    /// Plain text of every rendered chat line (for selection / copying).
+    pub chat_meta: Vec<LineMeta>,
+    pub chat_view: ChatView,
+    /// (session id, width) the chat was last laid out for.
+    pub chat_layout: (String, usize),
+    pub selection: Option<Selection>,
+    last_click: Option<(Instant, u16, u16)>,
+}
+
+const HISTORY_MAX: usize = 500;
+
+impl App {
+    pub fn new(paths: Paths) -> Self {
+        let mut warnings = Vec::new();
+        let cfg = match Config::load(&paths.config) {
+            Ok(c) => c,
+            Err(e) => {
+                let backup = paths.config.with_extension("json.bak");
+                let _ = std::fs::rename(&paths.config, &backup);
+                warnings.push(format!(
+                    "config error: {e}; backed up to {}, using defaults",
+                    backup.display()
+                ));
+                Config::default()
+            }
+        };
+        let store = SessionStore::new(&paths.sessions);
+        let (mut sessions, w) = store.load_all();
+        warnings.extend(w);
+        if sessions.is_empty() {
+            let s = Session::new("main");
+            let _ = store.save(&s);
+            sessions.push(s);
+        }
+        let current = cfg
+            .last_session
+            .as_ref()
+            .and_then(|id| sessions.iter().position(|s| &s.id == id))
+            .unwrap_or(sessions.len() - 1);
+
+        let (tx, rx) = mpsc::channel();
+        let (agent_tx, agent_rx) = mpsc::channel();
+        crate::theme::set(&cfg.server.theme);
+        let backend = Backend::new(tx, paths.engine_log.clone(), paths.ollama_log.clone());
+        let mut app = Self {
+            cfg,
+            store,
+            sessions,
+            current,
+            focus: Focus::Input,
+            sidebar_sel: current,
+            sessions_state: ListState::default(),
+            models_state: ListState::default(),
+            input: LineEditor::default(),
+            history: Vec::new(),
+            hist_pos: None,
+            hist_draft: String::new(),
+            scroll: 0,
+            page_height: 10,
+            modal: None,
+            backend,
+            rx,
+            generation: None,
+            pending: None,
+            gpus: Vec::new(),
+            agent_wait: None,
+            agent_tx,
+            agent_rx,
+            agent_ticket: 0,
+            #[cfg(feature = "agent")]
+            pending_change: None,
+            ollama_models: Vec::new(),
+            ollama_status: None,
+            pull: None,
+            flash: None,
+            sidebar_visible: true,
+            hit: HitAreas::default(),
+            should_quit: false,
+            mouse_changed: false,
+            tick: 0,
+            chat_meta: Vec::new(),
+            chat_view: ChatView::default(),
+            chat_layout: (String::new(), 0),
+            selection: None,
+            last_click: None,
+            paths,
+        };
+        for w in warnings {
+            app.error(w);
+        }
+        app
+    }
+
+    // ------------------------------------------------------------ helpers
+
+    pub fn cur(&self) -> &Session {
+        &self.sessions[self.current]
+    }
+
+    fn save_session_idx(&mut self, idx: usize) {
+        if let Some(s) = self.sessions.get(idx)
+            && let Err(e) = self.store.save(s)
+        {
+            self.set_flash(format!("could not save session: {e}"));
+        }
+    }
+
+    fn save_config(&mut self) {
+        if let Err(e) = self.cfg.save(&self.paths.config) {
+            self.set_flash(format!("could not save config: {e}"));
+        }
+    }
+
+    pub fn set_flash(&mut self, msg: impl Into<String>) {
+        self.flash = Some((msg.into(), Instant::now()));
+    }
+
+    pub fn flash_text(&self) -> Option<&str> {
+        self.flash
+            .as_ref()
+            .filter(|(_, t)| t.elapsed() < Duration::from_secs(5))
+            .map(|(m, _)| m.as_str())
+    }
+
+    fn push_to_current(&mut self, role: Role, text: String) {
+        let idx = self.current;
+        self.sessions[idx].push(Message::new(role, util::sanitize(&text), None));
+        self.save_session_idx(idx);
+    }
+
+    pub fn notice(&mut self, text: impl Into<String>) {
+        self.push_to_current(Role::Notice, text.into());
+    }
+
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.push_to_current(Role::Error, text.into());
+    }
+
+    pub fn sidebar_len(&self) -> usize {
+        self.sessions.len() + self.cfg.models.len()
+    }
+
+    pub fn sidebar_item(&self, i: usize) -> Option<SidebarItem> {
+        if i < self.sessions.len() {
+            return Some(SidebarItem::Session(i));
+        }
+        self.cfg
+            .recent_models()
+            .get(i - self.sessions.len())
+            .map(|m| SidebarItem::Model(m.source.clone()))
+    }
+
+    /// Show the sidebar if the user wants it and the terminal is wide enough
+    /// (it is always shown while focused).
+    pub fn sidebar_shown(&self, width: u16) -> bool {
+        self.focus == Focus::Sidebar || (self.sidebar_visible && width >= 64)
+    }
+
+    // ------------------------------------------------------------ events
+
+    pub fn on_event(&mut self, ev: Event) {
+        match ev {
+            Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
+                self.on_key(k)
+            }
+            Event::Paste(s) => self.on_paste(&s),
+            Event::Mouse(m) => self.on_mouse(m),
+            _ => {}
+        }
+    }
+
+    /// Process backend events. Returns true if anything changed.
+    pub fn drain_backend(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(r) = self.agent_rx.try_recv() {
+            changed = true;
+            self.on_agent_result(r);
+        }
+        while let Ok(ev) = self.rx.try_recv() {
+            changed = true;
+            self.handle_backend(ev);
+        }
+        if let Some(msg) = self.backend.poll_child() {
+            changed = true;
+            if self.generation.is_some() {
+                self.finalize_generation(Some(msg), false);
+            } else {
+                self.error(msg);
+            }
+        }
+        changed
+    }
+
+    fn handle_backend(&mut self, ev: BackendEvent) {
+        match ev {
+            BackendEvent::Devices(gpus) => self.gpus = gpus,
+            BackendEvent::LoadReady { .. } | BackendEvent::LoadFailed { .. } => {
+                let Some(outcome) = self.backend.apply_load_event(&ev) else {
+                    return;
+                };
+                let (source, since) = (outcome.source, outcome.since);
+                let party = self.cur().is_party();
+                match ev {
+                    BackendEvent::LoadReady { device, .. } => {
+                        let p = self.cfg.params_for(&source);
+                        let secs = since.map(|s| s.elapsed().as_secs_f64()).unwrap_or(0.0);
+                        let on = if device.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" on {device}")
+                        };
+                        self.notice(format!(
+                            "{} [{}] is ready{on} ({secs:.1}s) — ctx {}, temp {}, top-p {}.{}",
+                            self.cfg.display_name(&source),
+                            source.kind(),
+                            if p.ctx_size > 0 {
+                                p.ctx_size.to_string()
+                            } else {
+                                "default".into()
+                            },
+                            p.temperature,
+                            p.top_p,
+                            if party { "" } else { " Say something!" }
+                        ));
+                    }
+                    BackendEvent::LoadFailed { error, .. } => {
+                        let mut msg =
+                            format!("failed to load {}: {error}", self.cfg.display_name(&source));
+                        if matches!(source, ModelSource::Gguf(_)) {
+                            let tail = self.backend.engine_log_tail();
+                            if !tail.is_empty() {
+                                msg.push_str(&format!(" — log: {tail}"));
+                            }
+                            msg.push_str(&format!(
+                                " (full log: {})",
+                                self.backend.log_path().display()
+                            ));
+                        }
+                        self.error(msg);
+                    }
+                    _ => {}
+                }
+                self.try_start_pending();
+            }
+            BackendEvent::Token { gen_id, text } => {
+                let Some(g) = self.generation.as_mut().filter(|g| g.id == gen_id) else {
+                    return;
+                };
+                g.tokens += 1;
+                g.first_token.get_or_insert_with(Instant::now);
+                let (sid, mi) = (g.session_id.clone(), g.msg_index);
+                if let Some(m) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|s| s.id == sid)
+                    .and_then(|s| s.messages.get_mut(mi))
+                {
+                    m.content.push_str(&util::sanitize(&text));
+                }
+            }
+            BackendEvent::GenDone { gen_id, error } => {
+                if self.generation.as_ref().is_some_and(|g| g.id == gen_id) {
+                    self.finalize_generation(error, false);
+                }
+            }
+            BackendEvent::OllamaModels(res) => match res {
+                Ok(models) => {
+                    self.ollama_status = models.is_empty().then(|| {
+                        "No local models yet — press p to pull one (e.g. llama3.2)".into()
+                    });
+                    self.ollama_models = models;
+                    if let Some(Modal::Ollama { sel }) = &mut self.modal {
+                        *sel = (*sel).min(self.ollama_models.len());
+                    }
+                }
+                Err(e) => {
+                    self.ollama_models.clear();
+                    self.ollama_status = Some(format!("Ollama unavailable: {e}"));
+                }
+            },
+            BackendEvent::PullProgress {
+                status,
+                completed,
+                total,
+            } => {
+                if let Some(p) = &mut self.pull {
+                    p.status = status;
+                    p.completed = completed;
+                    p.total = total;
+                }
+            }
+            BackendEvent::PullDone { model, result } => {
+                self.backend.pull_finished();
+                self.pull = None;
+                match result {
+                    Ok(()) => {
+                        self.notice(format!(
+                            "pulled {model} — press F4 or /ollama {model} to load it"
+                        ));
+                        self.refresh_ollama();
+                    }
+                    Err(e) => self.error(format!("pull {model} failed: {e}")),
+                }
+            }
+        }
+    }
+
+    fn on_paste(&mut self, text: &str) {
+        if let Some(modal) = &mut self.modal {
+            match modal {
+                Modal::Form(f, _) => f.paste(text),
+                Modal::Prompt { editor, .. } => editor.insert_str(text, false),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(paths) = util::parse_dropped_gguf(text) {
+            self.open_gguf(paths);
+            return;
+        }
+        self.focus = Focus::Input;
+        self.input.insert_str(text, true);
+    }
+
+    fn on_mouse(&mut self, m: MouseEvent) {
+        if self.modal.is_some() {
+            return;
+        }
+        let pos = Position::new(m.column, m.row);
+        match m.kind {
+            MouseEventKind::ScrollUp => self.scroll_by(3),
+            MouseEventKind::ScrollDown => self.scroll_by(-3),
+            MouseEventKind::Down(MouseButton::Left) if self.hit.chat.contains(pos) => {
+                self.focus = Focus::Input;
+                let double = self.last_click.is_some_and(|(t, c, r)| {
+                    t.elapsed() < DOUBLE_CLICK && c == m.column && r == m.row
+                });
+                self.selection = None;
+                if let Some(p) = self.chat_pos(m.column, m.row) {
+                    if double {
+                        self.last_click = None;
+                        self.select_message(p.line);
+                    } else {
+                        self.last_click = Some((Instant::now(), m.column, m.row));
+                        self.selection = Some(Selection::at(p));
+                    }
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let chat = self.hit.chat;
+                if !self.selection.is_some_and(|s| s.dragging) || chat.height == 0 {
+                    return;
+                }
+                // Dragging past the top or bottom edge scrolls the chat.
+                if m.row < chat.y {
+                    self.scroll_by(1);
+                } else if m.row >= chat.y + chat.height {
+                    self.scroll_by(-1);
+                }
+                let row = m.row.clamp(chat.y, chat.y + chat.height - 1);
+                if let Some(p) = self.chat_pos(m.column, row)
+                    && let Some(sel) = &mut self.selection
+                {
+                    sel.head = p;
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if let Some(sel) = &mut self.selection
+                    && sel.dragging
+                {
+                    sel.dragging = false;
+                    if sel.is_empty() {
+                        self.selection = None;
+                    } else {
+                        self.copy_selection();
+                    }
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.selection = None;
+                if self.hit.sessions.contains(pos) {
+                    let idx = self.sessions_state.offset() + (m.row - self.hit.sessions.y) as usize;
+                    if idx < self.sessions.len() {
+                        self.sidebar_sel = idx;
+                        self.switch_session(idx);
+                    }
+                } else if self.hit.models.contains(pos) {
+                    let idx = self.models_state.offset() + (m.row - self.hit.models.y) as usize;
+                    let i = self.sessions.len() + idx;
+                    if let Some(SidebarItem::Model(src)) = self.sidebar_item(i) {
+                        self.sidebar_sel = i;
+                        self.open_load_form(src);
+                    }
+                } else if self.hit.input.contains(pos) {
+                    self.focus = Focus::Input;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Map a screen cell in the chat area to a position in the chat text.
+    fn chat_pos(&self, col: u16, row: u16) -> Option<Pos> {
+        let last = self.chat_meta.len().checked_sub(1)?;
+        let rel = i64::from(row) - i64::from(self.chat_view.y0);
+        let line = (self.chat_view.start as i64 + rel).clamp(0, last as i64) as usize;
+        Some(Pos {
+            line,
+            col: col.saturating_sub(self.chat_view.x0) as usize,
+        })
+    }
+
+    /// Double-click: select and copy one whole message.
+    fn select_message(&mut self, line: usize) {
+        let Some(msg) = self.chat_meta.get(line).map(|m| m.msg) else {
+            return;
+        };
+        let first = self
+            .chat_meta
+            .iter()
+            .position(|m| m.msg == msg)
+            .unwrap_or(line);
+        let last = self
+            .chat_meta
+            .iter()
+            .rposition(|m| m.msg == msg)
+            .unwrap_or(line);
+        let col = self.chat_meta[first].content_col;
+        self.selection = Some(Selection {
+            anchor: Pos { line: first, col },
+            head: Pos {
+                line: last,
+                col: usize::MAX / 2,
+            },
+            dragging: false,
+        });
+        if let Some(text) = self.cur().messages.get(msg).map(|m| m.content.clone()) {
+            self.copy_text(&text);
+        }
+    }
+
+    fn copy_selection(&mut self) {
+        let Some(sel) = self.selection else { return };
+        let text = crate::select::extract(&self.chat_meta, &sel);
+        self.copy_text(&text);
+    }
+
+    fn copy_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return self.set_flash("nothing to copy");
+        }
+        let msg = crate::clipboard::copy(text);
+        self.set_flash(msg);
+    }
+
+    /// Copy the most recent model reply in this session.
+    fn copy_last_reply(&mut self) {
+        match self
+            .cur()
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant && !m.content.is_empty())
+        {
+            Some(m) => {
+                let text = m.content.clone();
+                self.copy_text(&text);
+            }
+            None => self.set_flash("no reply to copy yet"),
+        }
+    }
+
+    fn scroll_by(&mut self, delta: isize) {
+        self.scroll = (self.scroll as isize + delta).max(0) as usize;
+    }
+
+    fn on_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+        // With text highlighted, Ctrl+C copies instead of quitting.
+        if ctrl
+            && key.code == KeyCode::Char('c')
+            && self.modal.is_none()
+            && self.selection.is_some()
+        {
+            self.copy_selection();
+            self.selection = None;
+            return;
+        }
+        if ctrl && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('q')) {
+            self.should_quit = true;
+            return;
+        }
+
+        if let Some(mut modal) = self.modal.take() {
+            let keep = self.handle_modal_key(&mut modal, &key);
+            if keep && self.modal.is_none() {
+                self.modal = Some(modal);
+            }
+            return;
+        }
+
+        // Global keys
+        match key.code {
+            KeyCode::F(1) => return self.open_help(),
+            KeyCode::F(2) => return self.open_settings(),
+            KeyCode::Char('g') if ctrl => return self.open_settings(),
+            KeyCode::F(3) => return self.open_current_params(),
+            KeyCode::Char('p') if ctrl => return self.open_current_params(),
+            KeyCode::F(4) => return self.open_ollama(),
+            KeyCode::Char('o') if ctrl => return self.open_ollama(),
+            KeyCode::Char('b') if ctrl => {
+                self.sidebar_visible = !self.sidebar_visible;
+                if !self.sidebar_visible {
+                    self.focus = Focus::Input;
+                }
+                return;
+            }
+            KeyCode::Char('n') if ctrl => return self.new_session(None),
+            KeyCode::Char('x') if ctrl => return self.cycle_session(1),
+            KeyCode::Up if alt => return self.cycle_session(-1),
+            KeyCode::Down if alt => return self.cycle_session(1),
+            KeyCode::Char(c @ '0'..='9') if alt => {
+                let n = if c == '0' {
+                    9
+                } else {
+                    c as usize - '1' as usize
+                };
+                if n < self.sessions.len() {
+                    self.switch_session(n);
+                }
+                return;
+            }
+            KeyCode::PageUp => return self.scroll_by(self.page_height.max(2) as isize - 1),
+            KeyCode::PageDown => return self.scroll_by(-(self.page_height.max(2) as isize - 1)),
+            KeyCode::Up if shift => return self.scroll_by(1),
+            KeyCode::Down if shift => return self.scroll_by(-1),
+            KeyCode::Home if ctrl => return self.scroll = usize::MAX / 2,
+            KeyCode::End if ctrl => return self.scroll = 0,
+            KeyCode::Char('y') if ctrl => return self.copy_last_reply(),
+            KeyCode::Esc if self.selection.is_some() => {
+                self.selection = None;
+                return;
+            }
+            KeyCode::Esc => {
+                if self.generation.is_some() || self.pending.is_some() {
+                    self.stop_generation();
+                } else if self.focus == Focus::Sidebar {
+                    self.focus = Focus::Input;
+                } else if self.scroll > 0 {
+                    self.scroll = 0;
+                }
+                return;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.focus = match self.focus {
+                    Focus::Input => {
+                        self.sidebar_sel = self.current;
+                        Focus::Sidebar
+                    }
+                    Focus::Sidebar => Focus::Input,
+                };
+                return;
+            }
+            _ => {}
+        }
+
+        match self.focus {
+            Focus::Input => self.input_key(key, alt),
+            Focus::Sidebar => self.sidebar_key(key),
+        }
+    }
+
+    fn input_key(&mut self, key: KeyEvent, alt: bool) {
+        match key.code {
+            KeyCode::Enter if alt => self.input.insert_char('\n'),
+            KeyCode::Enter => self.submit(),
+            KeyCode::Up => self.history_prev(),
+            KeyCode::Down => self.history_next(),
+            _ => {
+                if self.input.handle_key(&key) {
+                    self.hist_pos = None;
+                }
+            }
+        }
+    }
+
+    fn sidebar_key(&mut self, key: KeyEvent) {
+        let len = self.sidebar_len();
+        if len == 0 {
+            return;
+        }
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.sidebar_sel = (self.sidebar_sel + len - 1) % len
+            }
+            KeyCode::Down | KeyCode::Char('j') => self.sidebar_sel = (self.sidebar_sel + 1) % len,
+            KeyCode::Home | KeyCode::Char('g') => self.sidebar_sel = 0,
+            KeyCode::End | KeyCode::Char('G') => self.sidebar_sel = len - 1,
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Char('l') => {
+                match self.sidebar_item(self.sidebar_sel) {
+                    Some(SidebarItem::Session(i)) => {
+                        self.switch_session(i);
+                        self.focus = Focus::Input;
+                    }
+                    Some(SidebarItem::Model(src)) => self.open_load_form(src),
+                    None => {}
+                }
+            }
+            KeyCode::Char('e') | KeyCode::Char('p') => {
+                if let Some(SidebarItem::Model(src)) = self.sidebar_item(self.sidebar_sel) {
+                    self.open_params_form(src);
+                }
+            }
+            KeyCode::Char('d') | KeyCode::Delete => match self.sidebar_item(self.sidebar_sel) {
+                Some(SidebarItem::Session(i)) => {
+                    let s = &self.sessions[i];
+                    self.modal = Some(Modal::Confirm {
+                        text: format!(
+                            "Delete session #{} and its log ({} messages)?",
+                            s.name,
+                            s.messages.len()
+                        ),
+                        action: ConfirmAction::DeleteSession(s.id.clone()),
+                    });
+                }
+                Some(SidebarItem::Model(src)) => {
+                    self.modal = Some(Modal::Confirm {
+                        text: format!(
+                            "Forget saved parameters for {}? (the model file is not touched)",
+                            self.cfg.display_name(&src)
+                        ),
+                        action: ConfirmAction::ForgetModel(src.key()),
+                    });
+                }
+                None => {}
+            },
+            KeyCode::Char('r') => {
+                if let Some(SidebarItem::Session(i)) = self.sidebar_item(self.sidebar_sel) {
+                    self.switch_session(i);
+                    self.open_rename();
+                }
+            }
+            KeyCode::Char('n') => self.open_prompt(
+                "New session",
+                "Name for the new session",
+                "",
+                PromptPurpose::NewSession,
+            ),
+            _ => {}
+        }
+    }
+
+    fn handle_modal_key(&mut self, modal: &mut Modal, key: &KeyEvent) -> bool {
+        match modal {
+            Modal::Approve {
+                session_id,
+                step,
+                speaker,
+                tool,
+                args,
+                preview,
+                scroll,
+                always_ok,
+                ..
+            } => {
+                let (sid, step, speaker, tool, args) = (
+                    session_id.clone(),
+                    *step,
+                    speaker.clone(),
+                    tool.clone(),
+                    args.clone(),
+                );
+                let max_scroll = preview.lines().count().saturating_sub(3);
+                let page = (self.page_height / 2).max(3);
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                        self.agent_approved(&sid, step, speaker, tool, args, false);
+                    }
+                    KeyCode::Char('a') | KeyCode::Char('A') if *always_ok => {
+                        self.agent_approved(&sid, step, speaker, tool, args, true);
+                    }
+                    KeyCode::Char('n') | KeyCode::Char('N') => {
+                        self.agent_denied(&sid, step, speaker, &tool)
+                    }
+                    KeyCode::Esc => {
+                        self.agent_wait = None;
+                        #[cfg(feature = "agent")]
+                        {
+                            self.pending_change = None;
+                        }
+                        self.notice("agent stopped");
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *scroll = (*scroll + 1).min(max_scroll);
+                        return true;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *scroll = scroll.saturating_sub(1);
+                        return true;
+                    }
+                    KeyCode::PageDown | KeyCode::Char(' ') => {
+                        *scroll = (*scroll + page).min(max_scroll);
+                        return true;
+                    }
+                    KeyCode::PageUp => {
+                        *scroll = scroll.saturating_sub(page);
+                        return true;
+                    }
+                    KeyCode::Home => {
+                        *scroll = 0;
+                        return true;
+                    }
+                    KeyCode::End => {
+                        *scroll = max_scroll;
+                        return true;
+                    }
+                    _ => return true,
+                }
+                return false;
+            }
+            Modal::Invite { items, sel } => {
+                let n = items.len().max(1);
+                match key.code {
+                    KeyCode::Esc => return false,
+                    KeyCode::Up | KeyCode::Char('k') => *sel = (*sel + n - 1) % n,
+                    KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1) % n,
+                    KeyCode::Enter => {
+                        if let Some(src) = items.get(*sel).cloned() {
+                            self.invite(src);
+                        }
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            Modal::Help { scroll } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(10),
+                _ => return false,
+            },
+            Modal::Confirm { action, .. } => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    let action = std::mem::replace(action, ConfirmAction::ClearSession);
+                    self.confirm(action);
+                    return false;
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => return false,
+                _ => {}
+            },
+            Modal::Prompt {
+                editor, purpose, ..
+            } => match key.code {
+                KeyCode::Esc => return false,
+                KeyCode::Enter => {
+                    let text = editor.text().trim().to_string();
+                    let purpose = std::mem::replace(purpose, PromptPurpose::Pull);
+                    self.prompt_done(purpose, text);
+                    return false;
+                }
+                _ => {
+                    editor.handle_key(key);
+                }
+            },
+            Modal::Ollama { sel } => {
+                let n = self.ollama_models.len() + 1; // + "pull new"
+                match key.code {
+                    KeyCode::Esc | KeyCode::F(4) => return false,
+                    KeyCode::Up | KeyCode::Char('k') => *sel = (*sel + n - 1) % n,
+                    KeyCode::Down | KeyCode::Char('j') => *sel = (*sel + 1) % n,
+                    KeyCode::Char('r') => self.refresh_ollama(),
+                    KeyCode::Char('p') => {
+                        self.open_prompt(
+                            "Pull Ollama model",
+                            "Model name, e.g. llama3.2:3b or qwen3:8b",
+                            "",
+                            PromptPurpose::Pull,
+                        );
+                        return false;
+                    }
+                    KeyCode::Char('c') if self.backend.is_pulling() => self.backend.cancel_pull(),
+                    KeyCode::Enter => {
+                        if let Some(m) = self.ollama_models.get(*sel) {
+                            let src = ModelSource::Ollama(m.name.clone());
+                            self.open_load_form(src);
+                        } else {
+                            self.open_prompt(
+                                "Pull Ollama model",
+                                "Model name, e.g. llama3.2:3b or qwen3:8b",
+                                "",
+                                PromptPurpose::Pull,
+                            );
+                        }
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            Modal::Form(f, purpose) => match f.handle_key(key) {
+                FormAction::None => {
+                    if matches!(purpose, FormPurpose::Settings) {
+                        crate::theme::set(f.get("theme")); // live preview
+                    }
+                }
+                FormAction::Cancel => {
+                    crate::theme::set(&self.cfg.server.theme); // undo the preview
+                    return false;
+                }
+                FormAction::Button(b) => {
+                    let label = f.buttons.get(b).copied().unwrap_or("");
+                    if label == "Cancel" {
+                        crate::theme::set(&self.cfg.server.theme);
+                        return false;
+                    }
+                    if label == "Defaults" {
+                        let fields = match purpose {
+                            FormPurpose::Settings => {
+                                let locked = self.backend.any_active();
+                                let mut d = crate::config::ServerSettings::default();
+                                if locked {
+                                    d.gpu = self.cfg.server.gpu.clone();
+                                }
+                                form::settings_fields(&d, &self.gpus, locked)
+                            }
+                            _ => form::params_fields(&ModelParams::default()),
+                        };
+                        f.set_values(fields);
+                        if matches!(purpose, FormPurpose::Settings) {
+                            crate::theme::set(f.get("theme"));
+                        }
+                        return true;
+                    }
+                    match purpose {
+                        FormPurpose::Settings => self.apply_settings(f),
+                        FormPurpose::Load(src) => {
+                            let src = src.clone();
+                            self.apply_params(f, &src, true);
+                        }
+                        FormPurpose::Edit(src) => {
+                            let src = src.clone();
+                            self.apply_params(f, &src, false);
+                        }
+                    }
+                    return false;
+                }
+            },
+        }
+        true
+    }
+
+    // ------------------------------------------------------------ dialogs
+
+    fn open_help(&mut self) {
+        self.modal = Some(Modal::Help { scroll: 0 });
+    }
+
+    fn open_prompt(&mut self, title: &str, hint: &str, initial: &str, purpose: PromptPurpose) {
+        self.modal = Some(Modal::Prompt {
+            title: title.into(),
+            hint: hint.into(),
+            editor: LineEditor::with_text(initial),
+            purpose,
+        });
+    }
+
+    fn open_rename(&mut self) {
+        let name = self.cur().name.clone();
+        self.open_prompt(
+            "Rename session",
+            "New name for this session",
+            &name,
+            PromptPurpose::Rename,
+        );
+    }
+
+    fn prompt_done(&mut self, purpose: PromptPurpose, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        match purpose {
+            PromptPurpose::Pull => self.start_pull(text),
+            PromptPurpose::Rename => self.rename_session(&text),
+            PromptPurpose::NewSession => self.new_session(Some(text)),
+        }
+    }
+
+    fn confirm(&mut self, action: ConfirmAction) {
+        match action {
+            ConfirmAction::DeleteSession(id) => self.delete_session(&id),
+            ConfirmAction::ForgetModel(key) => {
+                if let Some(m) = self.cfg.models.remove(&key) {
+                    self.save_config();
+                    self.notice(format!("forgot saved parameters for {}", m.source.name()));
+                }
+                self.sidebar_sel = self.sidebar_sel.min(self.sidebar_len().saturating_sub(1));
+            }
+            ConfirmAction::ClearSession => {
+                if self
+                    .generation
+                    .as_ref()
+                    .is_some_and(|g| g.session_id == self.cur().id)
+                {
+                    self.stop_generation();
+                }
+                let idx = self.current;
+                self.sessions[idx].messages.clear();
+                self.save_session_idx(idx);
+                self.scroll = 0;
+            }
+        }
+    }
+
+    fn open_settings(&mut self) {
+        let mut f = Form::new(
+            " Settings ",
+            form::settings_fields(&self.cfg.server, &self.gpus, self.backend.any_active()),
+            vec!["Save", "Defaults", "Cancel"],
+        );
+        f.subtitle = vec![
+            match self.gpus.len() {
+                0 => {
+                    "No GPU found (Vulkan) — GGUF models run on the CPU. Ctrl+S saves.".to_string()
+                }
+                1 => "1 GPU found. Ctrl+S saves.".to_string(),
+                n => format!("{n} GPUs found. Ctrl+S saves."),
+            },
+            format!("Data directory: {}", self.paths.root.display()),
+        ];
+        self.modal = Some(Modal::Form(f, FormPurpose::Settings));
+    }
+
+    fn apply_settings(&mut self, f: &Form) {
+        let new = form::settings_from(f);
+        let old = std::mem::replace(&mut self.cfg.server, new);
+        self.save_config();
+        let s = &self.cfg.server;
+        if old.mouse != s.mouse {
+            self.mouse_changed = true;
+        }
+        crate::theme::set(&s.theme);
+        let gpu_changed = old.gpu != s.gpu;
+        let ollama_changed = old.ollama_url != s.ollama_url;
+        let current = self.backend.current_source().cloned();
+        self.notice("settings saved");
+        if gpu_changed {
+            let label = match self.cfg.server.gpu.as_str() {
+                "auto" => "automatically, fitted to free GPU memory".to_string(),
+                "cpu" => "on the CPU only".to_string(),
+                g => format!("on {g}"),
+            };
+            self.notice(format!("GGUF models will now run {label}"));
+        }
+        if ollama_changed && matches!(current, Some(ModelSource::Ollama(_))) {
+            self.notice("Ollama URL changed — type /reload to reconnect");
+        }
+    }
+
+    fn open_gguf(&mut self, paths: Vec<PathBuf>) {
+        if paths.len() > 1 {
+            self.notice(format!(
+                "{} files dropped — only one model can be loaded; using the first",
+                paths.len()
+            ));
+        }
+        let Some(p) = paths.into_iter().next() else {
+            return;
+        };
+        let p = std::fs::canonicalize(&p).unwrap_or(p);
+        self.open_load_form(ModelSource::Gguf(p));
+    }
+
+    pub fn open_load_form(&mut self, src: ModelSource) {
+        let saved = self.cfg.models.contains_key(&src.key());
+        let params = self.cfg.params_for(&src);
+        let mut f = Form::new(
+            format!(" Load model: {} ", self.cfg.display_name(&src)),
+            form::params_fields(&params),
+            vec!["Load", "Defaults", "Cancel"],
+        );
+        let mut sub = vec![match &src {
+            ModelSource::Gguf(p) => format!("GGUF  {}", p.display()),
+            ModelSource::Ollama(n) => format!("Ollama  {n}"),
+        }];
+        if let Ok(meta) = match &src {
+            ModelSource::Gguf(p) => std::fs::metadata(p).map(|m| m.len()),
+            ModelSource::Ollama(n) => self
+                .ollama_models
+                .iter()
+                .find(|m| &m.name == n)
+                .map(|m| m.size)
+                .ok_or(std::io::Error::other("")),
+        } {
+            let (kind, rest) = sub[0].split_once("  ").unwrap_or(("", ""));
+            sub[0] = format!("{kind} ({})  {rest}", util::human_bytes(meta));
+        }
+        sub.push(if saved {
+            "Using your saved parameters for this model.".into()
+        } else {
+            "New model — defaults shown. Parameters are saved for future loads.".into()
+        });
+        if self.cur().is_party() {
+            sub.push("This is a multiplayer chat: the model will join it.".into());
+        } else if let Some(cur) = self.backend.current_source() {
+            if cur != &src {
+                sub.push(format!(
+                    "Loading will unload {} (one model at a time).",
+                    self.cfg.display_name(cur)
+                ));
+            } else {
+                sub.push("This model is already loaded; it will be reloaded.".into());
+            }
+        }
+        f.subtitle = sub;
+        f.selected = f.fields.len(); // focus the Load button
+        self.modal = Some(Modal::Form(f, FormPurpose::Load(src)));
+    }
+
+    fn open_params_form(&mut self, src: ModelSource) {
+        let params = self.cfg.params_for(&src);
+        let mut f = Form::new(
+            format!(" Parameters: {} ", self.cfg.display_name(&src)),
+            form::params_fields(&params),
+            vec!["Apply", "Defaults", "Cancel"],
+        );
+        let loaded = self.backend.current_source() == Some(&src);
+        f.subtitle = vec![
+            "Sampling changes apply to the next reply.".into(),
+            if loaded {
+                "Fields marked [reload] restart the model when changed.".into()
+            } else {
+                "This model is not loaded; changes are saved for its next load.".into()
+            },
+        ];
+        self.modal = Some(Modal::Form(f, FormPurpose::Edit(src)));
+    }
+
+    fn open_current_params(&mut self) {
+        match self.backend.current_source().cloned() {
+            Some(src) => self.open_params_form(src),
+            None => {
+                self.set_flash("No model loaded — drop a .gguf file here or press F4 for Ollama")
+            }
+        }
+    }
+
+    fn apply_params(&mut self, f: &Form, src: &ModelSource, load: bool) {
+        let new = form::params_from(f);
+        let key = src.key();
+        let old = self.cfg.models.get(&key).map(|m| m.params.clone());
+        let old_display = self.cfg.display_name(src);
+        let last_used = if load {
+            now_secs()
+        } else {
+            self.cfg.models.get(&key).map(|m| m.last_used).unwrap_or(0)
+        };
+        self.cfg.models.insert(
+            key,
+            SavedModel {
+                source: src.clone(),
+                params: new.clone(),
+                last_used,
+            },
+        );
+        self.save_config();
+        let new_display = self.cfg.display_name(src);
+        if new_display != old_display {
+            self.notice(format!("{old_display} is now known as {new_display}"));
+        }
+        if load {
+            self.focus = Focus::Input;
+            if self.cur().is_party() {
+                // In a multiplayer chat, loading a model adds it to the chat.
+                self.invite(src.clone());
+            } else {
+                self.do_load(src.clone());
+            }
+            return;
+        }
+        let is_current = self.backend.current_source() == Some(src);
+        let needs_reload = old.as_ref().is_none_or(|o| o.load_time_differs(&new));
+        if is_current && needs_reload {
+            self.notice(format!(
+                "load-time parameters changed — reloading {}",
+                self.cfg.display_name(src)
+            ));
+            self.do_load(src.clone());
+        } else {
+            self.notice(format!(
+                "parameters saved for {}",
+                self.cfg.display_name(src)
+            ));
+        }
+    }
+
+    fn open_ollama(&mut self) {
+        self.modal = Some(Modal::Ollama { sel: 0 });
+        self.refresh_ollama();
+    }
+
+    fn refresh_ollama(&mut self) {
+        self.ollama_status = Some("Fetching models from Ollama…".into());
+        self.backend.list_ollama(&self.cfg.server);
+    }
+
+    fn start_pull(&mut self, model: String) {
+        let model = model.trim().to_string();
+        if model.is_empty() || model.contains(char::is_whitespace) {
+            self.error("invalid model name");
+            return;
+        }
+        match self.backend.pull_ollama(model.clone(), &self.cfg.server) {
+            Ok(()) => {
+                self.notice(format!("pulling {model} from the Ollama library…"));
+                self.pull = Some(Pull {
+                    model,
+                    status: "starting".into(),
+                    completed: 0,
+                    total: 0,
+                });
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    // ------------------------------------------------------------ models
+
+    fn do_load(&mut self, src: ModelSource) {
+        if self.generation.is_some() {
+            self.stop_generation();
+        }
+        let prev: Vec<String> = self
+            .backend
+            .slots
+            .iter()
+            .map(|sl| self.cfg.display_name(&sl.source))
+            .collect();
+        if !prev.is_empty() {
+            self.notice(format!("unloading {}", prev.join(", ")));
+        }
+        if let Some(m) = self.cfg.models.get_mut(&src.key()) {
+            m.last_used = now_secs();
+        }
+        let params = self.cfg.params_for(&src);
+        match self.backend.load(src.clone(), &params, &self.cfg.server) {
+            Ok(()) => self.notice(format!(
+                "loading {} [{}]{}…",
+                self.cfg.display_name(&src),
+                src.kind(),
+                if params.ctx_size > 0 {
+                    format!(" with ctx {}", params.ctx_size)
+                } else {
+                    String::new()
+                }
+            )),
+            Err(e) => self.error(format!("cannot load {}: {e}", self.cfg.display_name(&src))),
+        }
+        self.save_config();
+    }
+
+    fn unload(&mut self) {
+        if self.backend.slots.is_empty() {
+            return self.set_flash("no model loaded");
+        }
+        if self.generation.is_some() || self.pending.is_some() {
+            self.stop_generation();
+        }
+        let names: Vec<String> = self
+            .backend
+            .slots
+            .iter()
+            .map(|sl| self.cfg.display_name(&sl.source))
+            .collect();
+        self.backend.unload(&self.cfg.server);
+        self.notice(format!("unloaded {}", names.join(", ")));
+    }
+
+    // ------------------------------------------------------------ chat
+
+    fn submit(&mut self) {
+        let text = self.input.text();
+        if text.trim().is_empty() {
+            return;
+        }
+        self.input.clear();
+        self.hist_pos = None;
+        if self.history.last() != Some(&text) {
+            self.history.push(text.clone());
+            if self.history.len() > HISTORY_MAX {
+                self.history.remove(0);
+            }
+        }
+        self.scroll = 0;
+
+        // File paths first: on Unix an absolute path also starts with '/'.
+        if let Some(paths) = util::parse_dropped_gguf(&text) {
+            return self.open_gguf(paths);
+        }
+        if util::looks_like_gguf_path(&text) {
+            self.error(format!("file not found: {}", text.trim()));
+            return;
+        }
+        if let Some(rest) = text.strip_prefix('/') {
+            if !rest.starts_with('/') {
+                return self.run_command(rest.trim());
+            }
+            // "//text" sends a literal "/text"
+            return self.send_message(rest.to_string());
+        }
+        self.send_message(text);
+    }
+
+    fn send_message(&mut self, text: String) {
+        if self.cur().is_agent() && !cfg!(feature = "agent") {
+            self.notice("this is an agent chat — open it with chat_killer-agent to continue it");
+            self.input.set(&text);
+            return;
+        }
+        if self.generation.is_some() || self.pending.is_some() || self.agent_wait.is_some() {
+            self.set_flash("Still replying — press Esc to stop");
+            self.input.set(&text);
+            return;
+        }
+        if self.cur().is_party() {
+            return self.party_send(text);
+        }
+        if self.backend.slots.len() > 1 {
+            self.notice("the models of a multiplayer chat are loaded — load a model for this chat (drop a .gguf, F4, or pick one in the sidebar), or /invite to make this chat multiplayer");
+            self.input.set(&text);
+            return;
+        }
+        let Some(slot) = self.backend.slots.first().cloned() else {
+            self.notice("no model loaded — drag & drop a .gguf file here, paste its path, or press F4 for Ollama models");
+            self.input.set(&text);
+            return;
+        };
+        if !slot.is_ready() {
+            let n = self.cfg.display_name(&slot.source);
+            self.set_flash(format!("{n} is still loading…"));
+            self.input.set(&text);
+            return;
+        }
+        let idx = self.current;
+        let nick = self.cfg.server.nick.clone();
+        self.sessions[idx].push(Message::new(Role::User, util::sanitize(&text), Some(nick)));
+        self.start_turn(idx, slot.source, VecDeque::new());
+    }
+
+    /// Start one model's reply in session `idx`. `remaining` are the turns
+    /// that follow it (multiplayer).
+    fn start_turn(&mut self, idx: usize, speaker: ModelSource, remaining: VecDeque<ModelSource>) {
+        let params = self.cfg.params_for(&speaker);
+        let session = &self.sessions[idx];
+        #[cfg_attr(not(feature = "agent"), allow(unused_mut))]
+        let mut opts = GenOpts::default();
+        let ctx = if session.is_party() {
+            let name = |src: &ModelSource| self.cfg.display_name(src);
+            build_party_context(session, &speaker, &params, &self.cfg.server.nick, &name)
+        } else if let Some(_ag) = &session.agent {
+            #[cfg(feature = "agent")]
+            {
+                opts = agent_opts(&speaker, _ag.mode);
+                build_agent_context(session, &self.cfg.display_name(&speaker), &params, _ag)
+            }
+            #[cfg(not(feature = "agent"))]
+            build_context(session, &params)
+        } else {
+            build_context(session, &params)
+        };
+        // Agent steps always get room for a whole tool call.
+        let mut params = params;
+        if let Some(ag) = &self.sessions[idx].agent {
+            let min = if ag.mode >= crate::session::AgentMode::Edit {
+                AGENT_MIN_TOKENS_EDIT
+            } else {
+                AGENT_MIN_TOKENS
+            };
+            if (0..min).contains(&params.max_tokens) {
+                params.max_tokens = min;
+            }
+        }
+        match self
+            .backend
+            .chat(&speaker, ctx, &params, &self.cfg.server, opts)
+        {
+            Ok(id) => {
+                let mut msg =
+                    Message::new(Role::Assistant, "", Some(self.cfg.display_name(&speaker)));
+                msg.model = Some(speaker.key());
+                let mi = self.sessions[idx].push(msg);
+                self.generation = Some(Generation {
+                    id,
+                    session_id: self.sessions[idx].id.clone(),
+                    msg_index: mi,
+                    tokens: 0,
+                    started: Instant::now(),
+                    first_token: None,
+                    speaker,
+                    remaining,
+                    agent_step: 0,
+                });
+            }
+            Err(e) => self.error(e),
+        }
+        self.save_session_idx(idx);
+    }
+
+    fn stop_generation(&mut self) {
+        self.backend.cancel_gen();
+        self.pending = None;
+        if let Some(w) = self.agent_wait.take() {
+            if let Some(c) = &w.cancel {
+                c.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            if self.generation.is_none() {
+                self.notice(if w.cancel.is_some() {
+                    "command stopped, and the agent with it"
+                } else {
+                    "agent stopped"
+                });
+            }
+        }
+        if let Some(g) = &mut self.generation {
+            g.remaining.clear();
+        }
+        self.finalize_generation(None, true);
+    }
+
+    fn finalize_generation(&mut self, error: Option<String>, stopped: bool) {
+        let Some(g) = self.generation.take() else {
+            return;
+        };
+        self.backend.gen_finished(g.id);
+        let Some(si) = self.sessions.iter().position(|s| s.id == g.session_id) else {
+            return;
+        };
+        let speaker_name = self.cfg.display_name(&g.speaker);
+        let s = &mut self.sessions[si];
+        let party = s.is_party();
+        let agent = s.is_agent();
+        let mut empty = true;
+        let mut reply = String::new();
+        if let Some(m) = s.messages.get_mut(g.msg_index) {
+            if party {
+                strip_own_name(&mut m.content, &speaker_name);
+            }
+            let trimmed = m.content.trim_end().len();
+            m.content.truncate(trimmed);
+            empty = m.content.trim().is_empty();
+            reply.clone_from(&m.content);
+            if empty && m.role == Role::Assistant {
+                s.messages.remove(g.msg_index);
+            }
+        }
+        let ok = error.is_none() && !stopped && !empty;
+        let mut remaining = g.remaining.clone();
+        if let Some(e) = error {
+            s.push(Message::new(
+                Role::Error,
+                util::sanitize(&format!("{speaker_name}: {e}")),
+                None,
+            ));
+            // Skip this model's other turns; the rest of the party carries on.
+            remaining.retain(|m| m != &g.speaker);
+        } else if stopped {
+            s.push(Message::new(Role::Notice, "generation stopped", None));
+        } else if empty {
+            s.push(Message::new(
+                Role::Notice,
+                format!("{speaker_name} returned an empty reply"),
+                None,
+            ));
+        } else {
+            let secs = g.started.elapsed().as_secs_f64();
+            let rate = g
+                .tokens_per_sec()
+                .map(|r| format!(", {r:.1} tok/s"))
+                .unwrap_or_default();
+            self.flash = Some((
+                format!("{speaker_name}: {} tokens in {secs:.1}s{rate}", g.tokens),
+                Instant::now(),
+            ));
+        }
+        self.save_session_idx(si);
+        if agent && ok {
+            self.agent_after_reply(si, g.agent_step, g.speaker.clone(), &reply);
+            return;
+        }
+        let _ = (agent, ok);
+        if !stopped && !remaining.is_empty() {
+            self.pending = Some(PendingTurns {
+                session_id: g.session_id,
+                turns: remaining,
+            });
+            self.try_start_pending();
+        }
+    }
+
+    fn retry(&mut self) {
+        if self.generation.is_some() || self.pending.is_some() {
+            return self.set_flash("Still replying — press Esc to stop");
+        }
+        let idx = self.current;
+        let s = &mut self.sessions[idx];
+        let Some(last_user) = s.messages.iter().rposition(|m| m.role == Role::User) else {
+            return self.set_flash("nothing to retry");
+        };
+        s.messages.truncate(last_user + 1);
+        if s.is_party() {
+            let turns = party_turns(s, None);
+            self.queue_party_turns(idx, turns);
+            return;
+        }
+        match self.backend.slots.first().cloned() {
+            Some(slot) if slot.is_ready() && self.backend.slots.len() == 1 => {
+                self.start_turn(idx, slot.source, VecDeque::new())
+            }
+            _ => self.set_flash("no model is ready"),
+        }
+    }
+
+    // ------------------------------------------------------------ multiplayer
+
+    fn party_send(&mut self, text: String) {
+        let idx = self.current;
+        let target =
+            match mentioned_member(&self.sessions[idx], &text, &|m| self.cfg.display_name(m)) {
+                Ok(t) => t,
+                Err(name) => {
+                    self.error(format!(
+                        "nobody called @{name} is in this chat — /party lists the members"
+                    ));
+                    self.input.set(&text);
+                    return;
+                }
+            };
+        let nick = self.cfg.server.nick.clone();
+        self.sessions[idx].push(Message::new(Role::User, util::sanitize(&text), Some(nick)));
+        let turns = party_turns(&self.sessions[idx], target);
+        self.queue_party_turns(idx, turns);
+    }
+
+    fn queue_party_turns(&mut self, idx: usize, turns: VecDeque<ModelSource>) {
+        self.save_session_idx(idx);
+        if turns.is_empty() {
+            return;
+        }
+        self.pending = Some(PendingTurns {
+            session_id: self.sessions[idx].id.clone(),
+            turns,
+        });
+        self.ensure_party_loaded(idx);
+        self.try_start_pending();
+    }
+
+    /// Make the loaded models match session `idx`'s members: unload models
+    /// that aren't members (one model at a time outside multiplayer), load
+    /// missing members (spread across GPUs), refusing ones that won't fit.
+    fn ensure_party_loaded(&mut self, idx: usize) {
+        let members = self.sessions[idx].members.clone();
+        let strays: Vec<ModelSource> = self
+            .backend
+            .slots
+            .iter()
+            .map(|s| s.source.clone())
+            .filter(|s| !members.contains(s))
+            .collect();
+        for src in strays {
+            self.backend.remove(&src, &self.cfg.server);
+        }
+        // Biggest first, so big models get first pick of the GPUs.
+        let mut missing: Vec<ModelSource> = members
+            .into_iter()
+            .filter(|m| self.backend.slot(m).is_none())
+            .collect();
+        missing.sort_by_key(|m| match m {
+            ModelSource::Gguf(p) => {
+                std::cmp::Reverse(std::fs::metadata(p).map(|md| md.len()).unwrap_or(0))
+            }
+            ModelSource::Ollama(_) => std::cmp::Reverse(0),
+        });
+        for m in missing {
+            if let Err(e) = self.check_fits(&m) {
+                self.error(e);
+                continue;
+            }
+            let params = self.cfg.params_for(&m);
+            match self.backend.add(m.clone(), &params, &self.cfg.server, true) {
+                Ok(()) => self.notice(format!(
+                    "loading {} [{}] for this chat…",
+                    self.cfg.display_name(&m),
+                    m.kind()
+                )),
+                Err(e) => self.error(format!("cannot load {}: {e}", self.cfg.display_name(&m))),
+            }
+        }
+    }
+
+    /// Refuse to load a GGUF member that clearly can't fit alongside the
+    /// models already loaded (free GPU memory + available RAM).
+    fn check_fits(&self, src: &ModelSource) -> Result<(), String> {
+        let ModelSource::Gguf(path) = src else {
+            return Ok(());
+        };
+        let need = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) as f64 * 1.1 + 512e6;
+        let gpu_free: f64 = crate::engine::list_gpus()
+            .iter()
+            .map(|g| g.free as f64)
+            .sum();
+        // Models still loading haven't taken their memory yet.
+        let pending: f64 = self
+            .backend
+            .slots
+            .iter()
+            .filter(|s| !s.is_ready())
+            .filter_map(|s| match &s.source {
+                ModelSource::Gguf(p) => std::fs::metadata(p).ok().map(|m| m.len() as f64),
+                ModelSource::Ollama(_) => None,
+            })
+            .sum();
+        let avail = gpu_free + util::mem_available() as f64 - pending;
+        if need > avail {
+            return Err(format!(
+                "not enough memory to keep {} loaded with the others (needs about {}, about {} free) — /kick a member or use a smaller model",
+                self.cfg.display_name(src),
+                util::human_bytes(need as u64),
+                util::human_bytes(avail.max(0.0) as u64)
+            ));
+        }
+        Ok(())
+    }
+
+    /// Start the next queued turn if its model is ready. Turns for members
+    /// that are no longer loaded (or loading) are dropped.
+    fn try_start_pending(&mut self) {
+        if self.generation.is_some() {
+            return;
+        }
+        let Some(mut p) = self.pending.take() else {
+            return;
+        };
+        let Some(idx) = self.sessions.iter().position(|s| s.id == p.session_id) else {
+            return;
+        };
+        while let Some(next) = p.turns.front() {
+            let present =
+                self.sessions[idx].members.contains(next) && self.backend.slot(next).is_some();
+            if present {
+                break;
+            }
+            p.turns.pop_front();
+        }
+        let Some(next) = p.turns.front().cloned() else {
+            return;
+        };
+        if self.backend.is_ready_src(&next) {
+            p.turns.pop_front();
+            self.start_turn(idx, next, p.turns);
+        } else {
+            self.pending = Some(p); // still loading: wait for LoadReady
+        }
+    }
+
+    /// Add a model to the current chat, making it multiplayer.
+    fn invite(&mut self, src: ModelSource) {
+        let idx = self.current;
+        if self.sessions[idx].is_agent() {
+            return self
+                .error("agent chats use one model — start a new chat (Ctrl+N) for multiplayer");
+        }
+        if self.generation.is_some() || self.pending.is_some() {
+            return self.set_flash("Wait for the current replies to finish (Esc stops them)");
+        }
+        let s = &mut self.sessions[idx];
+        if !s.is_party() {
+            // The model already in use becomes the first member.
+            if let Some(first) = self.backend.current_source().cloned()
+                && self.backend.slots.len() == 1
+                && first != src
+            {
+                s.members.push(first);
+            }
+        }
+        if s.members.contains(&src) {
+            return self.set_flash(format!(
+                "{} is already in this chat",
+                self.cfg.display_name(&src)
+            ));
+        }
+        if s.members.len() >= MAX_MEMBERS {
+            return self.error(format!(
+                "a multiplayer chat can have at most {MAX_MEMBERS} models — /kick one first"
+            ));
+        }
+        let name = self.cfg.display_name(&src);
+        if s.members
+            .iter()
+            .any(|m| self.cfg.display_name(m).eq_ignore_ascii_case(&name))
+        {
+            self.notice(format!("another member is also called {name} — give one a nickname with /name to tell them apart"));
+        }
+        let s = &mut self.sessions[idx];
+        s.members.push(src.clone());
+        if !self.cfg.models.contains_key(&src.key()) {
+            let params = self.cfg.params_for(&src);
+            self.cfg.models.insert(
+                src.key(),
+                SavedModel {
+                    source: src.clone(),
+                    params,
+                    last_used: now_secs(),
+                },
+            );
+            self.save_config();
+        }
+        self.save_session_idx(idx);
+        self.notice(format!(
+            "{} has joined &{}",
+            self.cfg.display_name(&src),
+            self.cur().name
+        ));
+        self.ensure_party_loaded(idx);
+    }
+
+    fn kick(&mut self, who: &str) {
+        let idx = self.current;
+        if self.generation.is_some() || self.pending.is_some() {
+            return self.set_flash("Wait for the current replies to finish (Esc stops them)");
+        }
+        let name = |m: &ModelSource| self.cfg.display_name(m);
+        let Some(pos) = find_member(&self.sessions[idx], who, &name) else {
+            return self.error(format!(
+                "nobody called {who} is in this chat — /party lists the members"
+            ));
+        };
+        let src = self.sessions[idx].members.remove(pos);
+        self.backend.remove(&src, &self.cfg.server);
+        self.save_session_idx(idx);
+        self.notice(format!(
+            "{} has left &{}",
+            self.cfg.display_name(&src),
+            self.cur().name
+        ));
+        if self.cur().members.is_empty() {
+            self.notice("this is a normal chat again");
+        }
+    }
+
+    fn party_status(&mut self) {
+        let s = self.cur();
+        if !s.is_party() {
+            return self
+                .notice("this is a normal chat — /invite a second model to make it multiplayer");
+        }
+        let list: Vec<String> = s
+            .members
+            .iter()
+            .map(|m| {
+                let state = match self.backend.slot(m).map(|sl| &sl.state) {
+                    Some(SlotState::Ready { device }) if !device.is_empty() => {
+                        format!("ready on {device}")
+                    }
+                    Some(SlotState::Ready { .. }) => "ready".into(),
+                    Some(SlotState::Loading { .. }) => "loading".into(),
+                    None => "not loaded (loads on your next message)".into(),
+                };
+                format!("{} [{}] — {state}", self.cfg.display_name(m), m.kind())
+            })
+            .collect();
+        let rounds = s.rounds;
+        self.notice(format!(
+            "members, in speaking order: {}. Extra rounds after each message: {rounds}.",
+            list.join("; ")
+        ));
+    }
+
+    /// Turn a /invite argument into a model: a saved model's name, a .gguf
+    /// path, or an Ollama model name.
+    fn resolve_model_arg(&self, arg: &str) -> Option<ModelSource> {
+        if let Some(paths) = util::parse_dropped_gguf(arg) {
+            let p = std::fs::canonicalize(&paths[0]).unwrap_or_else(|_| paths[0].clone());
+            return Some(ModelSource::Gguf(p));
+        }
+        let wanted = arg.trim().to_lowercase();
+        if let Some(m) = self.cfg.recent_models().into_iter().find(|m| {
+            self.cfg.display_name(&m.source).to_lowercase() == wanted
+                || m.source.name().to_lowercase() == wanted
+        }) {
+            return Some(m.source.clone());
+        }
+        let name = arg.trim().strip_prefix("ollama:").unwrap_or(arg.trim());
+        (!name.contains('/') && !name.contains(char::is_whitespace) && !name.is_empty())
+            .then(|| ModelSource::Ollama(name.to_string()))
+    }
+
+    fn gpu_command(&mut self, arg: &str) {
+        let list = if self.gpus.is_empty() {
+            "none found (models run on the CPU)".to_string()
+        } else {
+            self.gpus
+                .iter()
+                .enumerate()
+                .map(|(i, g)| {
+                    format!(
+                        "{}: {} ({} free)",
+                        i + 1,
+                        g.name,
+                        util::human_bytes(g.free as u64)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        if arg.is_empty() {
+            return self.notice(format!(
+                "GPU setting: {} — GPUs: {list}. Change with /gpu auto | cpu | <number>",
+                self.cfg.server.gpu
+            ));
+        }
+        if self.backend.any_active() {
+            return self.error(
+                "unload the model first (/unload) — the GPU can't change while a model is loaded",
+            );
+        }
+        let value = match arg.to_lowercase().as_str() {
+            "auto" | "automatic" => "auto".to_string(),
+            "cpu" => "cpu".to_string(),
+            n => match n
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| self.gpus.get(i))
+            {
+                Some(g) => g.name.clone(),
+                None => return self.error(format!("no GPU {arg} — GPUs: {list}")),
+            },
+        };
+        self.cfg.server.gpu = value.clone();
+        self.save_config();
+        self.notice(format!("GGUF models will now run on: {value}"));
+    }
+
+    // ------------------------------------------------------------ agent
+
+    #[cfg(not(feature = "agent"))]
+    fn agent_command(&mut self, _arg: &str) {
+        self.notice("agent chats need the agent build, chat_killer-agent (the normal chat_killer can't use tools)");
+    }
+
+    #[cfg(feature = "agent")]
+    fn agent_command(&mut self, arg: &str) {
+        let idx = self.current;
+        if arg.is_empty() {
+            return match &self.sessions[idx].agent {
+                Some(ag) => self.notice(format!(
+                    "agent chat — workspace: {} · {} mode · up to {} steps per message · {}{}",
+                    ag.workspace.display(),
+                    ag.mode.name(),
+                    ag.max_steps,
+                    if ag.ask { "asks before every tool call" } else { "read-only tools run without asking" },
+                    if ag.mode == crate::session::AgentMode::Full {
+                        if ag.sandbox { " · commands sandboxed" } else { " · commands NOT sandboxed" }
+                    } else {
+                        ""
+                    }
+                )),
+                None => self.notice("usage: /agent <folder> — the model can then work with the files in that folder (/agent off to stop)"),
+            };
+        }
+        if self.generation.is_some() || self.pending.is_some() || self.agent_wait.is_some() {
+            return self.set_flash("Wait for the current reply to finish (Esc stops it)");
+        }
+        if arg.eq_ignore_ascii_case("off") {
+            self.sessions[idx].agent = None;
+            self.save_session_idx(idx);
+            return self.notice("this is a normal chat again — the model can no longer use tools");
+        }
+        if self.sessions[idx].is_party() {
+            return self
+                .error("multiplayer chats can't be agent chats — start a new chat (Ctrl+N) first");
+        }
+        let ws = match crate::agent::workspace_from_arg(arg) {
+            Ok(w) => w,
+            Err(e) => return self.error(e),
+        };
+        let mut ag = self.sessions[idx]
+            .agent
+            .take()
+            .unwrap_or_else(|| AgentSettings::new(ws.clone()));
+        ag.workspace = ws.clone();
+        self.sessions[idx].agent = Some(ag);
+        self.save_session_idx(idx);
+        let mode = self.sessions[idx]
+            .agent
+            .as_ref()
+            .map_or(crate::session::AgentMode::Read, |a| a.mode);
+        self.notice(format!(
+            "agent chat ({} mode): the model can now {} in {} — nothing outside it. {}",
+            mode.name(),
+            mode_can(mode),
+            ws.display(),
+            if mode == crate::session::AgentMode::Read {
+                "/mode edit lets it change files."
+            } else {
+                "You approve every change first (/undo takes one back); /mode read makes it look-only."
+            }
+        ));
+        if let Some(src) = self.backend.current_source().cloned() {
+            let p = self.cfg.params_for(&src);
+            if p.ctx_size > 0 && p.ctx_size < 16384 {
+                self.notice(format!(
+                    "tip: {} has a {}-token context; file contents fill it quickly — 16384 or more works better for agents (F3)",
+                    self.cfg.display_name(&src),
+                    p.ctx_size
+                ));
+            }
+        }
+    }
+
+    /// An agent reply has finished: run its tool call, or stop if it answered.
+    #[cfg(feature = "agent")]
+    fn agent_after_reply(&mut self, si: usize, step: u32, speaker: ModelSource, reply: &str) {
+        let Some(ag) = self.sessions[si].agent.clone() else {
+            return;
+        };
+        match crate::agent::parse_call(reply, ag.mode) {
+            None => {
+                if step > 0 {
+                    self.set_flash(format!("agent finished after {step} tool step(s)"));
+                }
+            }
+            Some(Err(e)) => {
+                // Tell the model what was wrong so it can try again.
+                self.agent_push_tool(si, "invalid tool call", format!("error: {e}"));
+                self.agent_continue(si, step, speaker);
+            }
+            Some(Ok(call)) => {
+                use crate::agent::{is_command, is_write};
+                let always = ag.always.contains(&call.name);
+                let (preview, desc, ask, always_ok) = if is_write(&call.name) {
+                    match crate::agent::prepare_change(&call, &ag.workspace) {
+                        Ok(change) => {
+                            let (diff, desc) = (change.diff.clone(), change.desc.clone());
+                            if always {
+                                let dir = self.backup_dir(&self.sessions[si].id);
+                                return self.agent_job(
+                                    si,
+                                    step,
+                                    speaker,
+                                    &call.name,
+                                    AgentJob::Apply(Box::new(change), dir),
+                                );
+                            }
+                            self.pending_change = Some(change);
+                            (diff, desc, true, true)
+                        }
+                        Err(e) => {
+                            self.agent_push_tool(si, &call.name, format!("error: {e}"));
+                            return self.agent_continue(si, step, speaker);
+                        }
+                    }
+                } else if is_command(&call.name) {
+                    if ag.sandbox && crate::agent::bwrap_path().is_none() {
+                        self.error("the agent wants to run a command, but bubblewrap isn't installed — install it (sudo pacman -S bubblewrap) for sandboxed commands, or /sandbox off (risky) to run them unconfined");
+                        self.agent_push_tool(si, &call.name, "error: commands can't run: the sandbox (bubblewrap) isn't installed. Carry on without running commands.".into());
+                        return self.agent_continue(si, step, speaker);
+                    }
+                    let cmd = call
+                        .args
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let timeout = command_timeout(&call);
+                    let mut preview = format!(
+                        "$ {cmd}\n\nin {} · time limit {timeout}s · {}",
+                        ag.workspace.display(),
+                        if ag.sandbox {
+                            "sandboxed: no network, only the workspace can be changed"
+                        } else {
+                            "NOT sandboxed: runs as you, with your files and network"
+                        }
+                    );
+                    if ag.sandbox
+                        && ag.toolchains
+                        && let Some(home) = crate::agent::home_dir()
+                    {
+                        let names = crate::agent::find_toolchains(&home).names(&home);
+                        if !names.is_empty() {
+                            preview.push_str(&format!(
+                                "\ncan use your toolchains (read-only): {}",
+                                names.join(", ")
+                            ));
+                        }
+                    }
+                    let auto = ag.sandbox && always;
+                    (preview, crate::agent::describe(&call), !auto, ag.sandbox)
+                } else {
+                    (
+                        String::new(),
+                        crate::agent::describe(&call),
+                        ag.ask && !always,
+                        true,
+                    )
+                };
+                if !ask {
+                    return self.agent_run(si, step, speaker, call);
+                }
+                self.agent_wait = Some(AgentWait {
+                    session_id: self.sessions[si].id.clone(),
+                    step,
+                    tool: call.name.clone(),
+                    approving: true,
+                    speaker: speaker.clone(),
+                    ticket: 0,
+                    cancel: None,
+                });
+                self.modal = Some(Modal::Approve {
+                    session_id: self.sessions[si].id.clone(),
+                    step,
+                    speaker,
+                    tool: call.name,
+                    args: call.args,
+                    desc,
+                    preview,
+                    scroll: 0,
+                    always_ok,
+                });
+            }
+        }
+    }
+
+    #[cfg(not(feature = "agent"))]
+    fn agent_after_reply(&mut self, _si: usize, _step: u32, _speaker: ModelSource, _reply: &str) {}
+
+    #[cfg(feature = "agent")]
+    fn agent_run(
+        &mut self,
+        si: usize,
+        step: u32,
+        speaker: ModelSource,
+        call: crate::agent::ToolCall,
+    ) {
+        let Some(ag) = &self.sessions[si].agent else {
+            return;
+        };
+        let job = if crate::agent::is_command(&call.name) {
+            AgentJob::Command {
+                command: call
+                    .args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                timeout: command_timeout(&call),
+                sandbox: ag.sandbox,
+                toolchains: ag.toolchains,
+            }
+        } else {
+            AgentJob::Tool(call.clone())
+        };
+        self.agent_job(si, step, speaker, &call.name, job);
+    }
+
+    /// Run a tool's work on a thread; its result comes back through
+    /// `on_agent_result`.
+    #[cfg(feature = "agent")]
+    fn agent_job(&mut self, si: usize, step: u32, speaker: ModelSource, tool: &str, job: AgentJob) {
+        let Some(ag) = self.sessions[si].agent.clone() else {
+            return;
+        };
+        self.agent_ticket += 1;
+        let ticket = self.agent_ticket;
+        let cancel = matches!(job, AgentJob::Command { .. })
+            .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        self.agent_wait = Some(AgentWait {
+            session_id: self.sessions[si].id.clone(),
+            step,
+            tool: tool.to_string(),
+            approving: false,
+            speaker,
+            ticket,
+            cancel: cancel.clone(),
+        });
+        let tx = self.agent_tx.clone();
+        std::thread::spawn(move || {
+            let (result, undo) = match job {
+                AgentJob::Tool(call) => (crate::agent::run(&call, &ag.workspace), None),
+                AgentJob::Apply(change, dir) => match crate::agent::apply_change(&change, &dir) {
+                    Ok((out, entry)) => (Ok(out), Some(entry)),
+                    Err(e) => (Err(e), None),
+                },
+                AgentJob::Command {
+                    command,
+                    timeout,
+                    sandbox,
+                    toolchains,
+                } => (
+                    crate::agent::run_command(
+                        &ag.workspace,
+                        &command,
+                        timeout,
+                        sandbox,
+                        toolchains,
+                        cancel.unwrap_or_default(),
+                    ),
+                    None,
+                ),
+            };
+            let _ = tx.send(AgentResult {
+                ticket,
+                result,
+                undo,
+            });
+        });
+    }
+
+    #[cfg(feature = "agent")]
+    fn backup_dir(&self, session_id: &str) -> PathBuf {
+        let safe: String = session_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        self.paths.root.join("backups").join(safe)
+    }
+
+    #[cfg(feature = "agent")]
+    fn on_agent_result(&mut self, r: AgentResult) {
+        let Some(w) = self
+            .agent_wait
+            .take_if(|w| !w.approving && w.ticket == r.ticket)
+        else {
+            return; // stopped meanwhile
+        };
+        let Some(si) = self.sessions.iter().position(|s| s.id == w.session_id) else {
+            return;
+        };
+        let content = match r.result {
+            Ok(out) => out,
+            Err(e) => format!("error: {e}"),
+        };
+        if let Some(entry) = r.undo {
+            let undo = &mut self.sessions[si].undo;
+            undo.push(entry);
+            while undo.len() > UNDO_MAX {
+                let old = undo.remove(0);
+                if let Some(b) = old.backup {
+                    let _ = std::fs::remove_file(b);
+                }
+            }
+        }
+        self.agent_push_tool(si, &w.tool, content);
+        self.agent_continue(si, w.step, w.speaker);
+    }
+
+    #[cfg(not(feature = "agent"))]
+    fn on_agent_result(&mut self, _r: AgentResult) {}
+
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    fn agent_push_tool(&mut self, si: usize, tool: &str, content: String) {
+        let mut m = Message::new(Role::Tool, util::sanitize(&content), Some(tool.to_string()));
+        m.model = None;
+        self.sessions[si].push(m);
+        self.save_session_idx(si);
+    }
+
+    /// Start the agent's next step, unless it has used up its steps.
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    fn agent_continue(&mut self, si: usize, step: u32, speaker: ModelSource) {
+        let max = self.sessions[si].agent.as_ref().map_or(0, |a| a.max_steps);
+        let next = step + 1;
+        if next > max {
+            let msg = format!(
+                "the agent stopped after {max} tool steps — reply (e.g. \"continue\") to let it go on, or /steps to allow more"
+            );
+            self.sessions[si].push(Message::new(Role::Notice, msg, None));
+            self.save_session_idx(si);
+            return;
+        }
+        if !self.backend.is_ready_src(&speaker) {
+            self.sessions[si].push(Message::new(
+                Role::Notice,
+                "the agent's model is no longer loaded, so it stopped",
+                None,
+            ));
+            self.save_session_idx(si);
+            return;
+        }
+        self.start_turn(si, speaker, VecDeque::new());
+        if let Some(g) = &mut self.generation {
+            g.agent_step = next;
+        }
+    }
+
+    #[cfg_attr(not(feature = "agent"), allow(unused_variables))]
+    fn agent_approved(
+        &mut self,
+        sid: &str,
+        step: u32,
+        speaker: ModelSource,
+        tool: String,
+        args: serde_json::Value,
+        always: bool,
+    ) {
+        self.agent_wait = None;
+        let Some(si) = self.sessions.iter().position(|s| s.id == sid) else {
+            return;
+        };
+        if always {
+            if let Some(ag) = &mut self.sessions[si].agent
+                && !ag.always.contains(&tool)
+            {
+                ag.always.push(tool.clone());
+            }
+            self.save_session_idx(si);
+        }
+        #[cfg(feature = "agent")]
+        {
+            if crate::agent::is_write(&tool) {
+                match self.pending_change.take() {
+                    Some(change) => {
+                        let dir = self.backup_dir(&self.sessions[si].id);
+                        self.agent_job(
+                            si,
+                            step,
+                            speaker,
+                            &tool,
+                            AgentJob::Apply(Box::new(change), dir),
+                        );
+                    }
+                    None => self.error("the change to approve went missing — nothing was changed"),
+                }
+                return;
+            }
+            self.agent_run(
+                si,
+                step,
+                speaker,
+                crate::agent::ToolCall { name: tool, args },
+            );
+        }
+    }
+
+    #[cfg_attr(not(feature = "agent"), allow(unused_variables))]
+    fn agent_denied(&mut self, sid: &str, step: u32, speaker: ModelSource, tool: &str) {
+        self.agent_wait = None;
+        #[cfg(feature = "agent")]
+        {
+            self.pending_change = None;
+        }
+        let Some(si) = self.sessions.iter().position(|s| s.id == sid) else {
+            return;
+        };
+        #[cfg(feature = "agent")]
+        {
+            self.agent_push_tool(si, tool, "error: the user denied this tool call. Don't try it again; answer with what you know, or ask the user.".into());
+            self.agent_continue(si, step, speaker);
+        }
+    }
+
+    #[cfg(not(feature = "agent"))]
+    fn mode_command(&mut self, _arg: &str) {
+        self.agent_command("");
+    }
+    #[cfg(not(feature = "agent"))]
+    fn sandbox_command(&mut self, _arg: &str) {
+        self.agent_command("");
+    }
+    #[cfg(not(feature = "agent"))]
+    fn undo_command(&mut self, _arg: &str) {
+        self.agent_command("");
+    }
+    #[cfg(not(feature = "agent"))]
+    fn changes_command(&mut self) {
+        self.agent_command("");
+    }
+
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    fn agent_busy(&self) -> bool {
+        self.generation.is_some() || self.pending.is_some() || self.agent_wait.is_some()
+    }
+
+    /// /mode read | edit | full
+    #[cfg(feature = "agent")]
+    fn mode_command(&mut self, arg: &str) {
+        use crate::session::AgentMode;
+        let idx = self.current;
+        let Some(ag) = &self.sessions[idx].agent else {
+            return self.error("this isn't an agent chat — /agent <folder> makes it one");
+        };
+        if arg.is_empty() {
+            return self.notice(format!(
+                "{} mode: the agent can {} — /mode read | edit | full to change it",
+                ag.mode.name(),
+                mode_can(ag.mode)
+            ));
+        }
+        let Some(mode) = AgentMode::parse(arg) else {
+            return self.error("usage: /mode read | edit | full — look only · also change files · also run commands");
+        };
+        if self.agent_busy() {
+            return self.set_flash("Wait for the agent to finish (Esc stops it)");
+        }
+        let sandbox = ag.sandbox;
+        if let Some(ag) = &mut self.sessions[idx].agent {
+            ag.mode = mode;
+        }
+        self.save_session_idx(idx);
+        self.notice(format!(
+            "{} mode: the agent can now {}",
+            mode.name(),
+            mode_can(mode)
+        ));
+        if mode >= AgentMode::Edit {
+            self.notice("every change is shown as a diff and needs your OK; /undo takes the last one back, /changes lists them");
+        }
+        if mode == AgentMode::Full {
+            if !sandbox {
+                self.notice("warning: the sandbox is off — commands run as you, with your files and network (/sandbox on)");
+            } else if crate::agent::bwrap_path().is_none() {
+                self.error("commands need bubblewrap for the sandbox, and it isn't installed: sudo pacman -S bubblewrap");
+            } else {
+                self.notice("commands run sandboxed: no network, and only the workspace can be changed; each needs your OK");
+            }
+        }
+    }
+
+    /// /sandbox on | off
+    #[cfg(feature = "agent")]
+    fn sandbox_command(&mut self, arg: &str) {
+        let idx = self.current;
+        let Some(ag) = &self.sessions[idx].agent else {
+            return self.error("this isn't an agent chat — /agent <folder> makes it one");
+        };
+        let arg = arg.to_lowercase();
+        if let Some(rest) = arg.strip_prefix("tools") {
+            return self.sandbox_tools(rest.trim());
+        }
+        let on = match arg.as_str() {
+            "" => {
+                let have = crate::agent::bwrap_path().is_some();
+                let tools = match crate::agent::home_dir() {
+                    Some(h) if ag.toolchains => {
+                        let names = crate::agent::find_toolchains(&h).names(&h);
+                        if names.is_empty() {
+                            " · no toolchains found in your home folder".to_string()
+                        } else {
+                            format!(" · your toolchains, read-only: {}", names.join(", "))
+                        }
+                    }
+                    _ => " · your home toolchains are not used (/sandbox tools on)".to_string(),
+                };
+                return self.notice(format!(
+                    "the command sandbox is {} for this chat{}{} — /sandbox on | off, /sandbox tools on | off",
+                    if ag.sandbox { "on" } else { "OFF" },
+                    if ag.sandbox { tools.as_str() } else { "" },
+                    if have {
+                        ""
+                    } else {
+                        " (bubblewrap isn't installed, so sandboxed commands can't run)"
+                    }
+                ));
+            }
+            "on" | "yes" | "true" => true,
+            "off" | "no" | "false" => false,
+            _ => return self.error("usage: /sandbox on | off  ·  /sandbox tools on | off"),
+        };
+        if self.agent_busy() {
+            return self.set_flash("Wait for the agent to finish (Esc stops it)");
+        }
+        if let Some(ag) = &mut self.sessions[idx].agent {
+            ag.sandbox = on;
+            if !on {
+                // "Always allow" for commands only ever applies in the sandbox.
+                ag.always.retain(|t| !crate::agent::is_command(t));
+            }
+        }
+        self.save_session_idx(idx);
+        if on {
+            self.notice("commands now run in the sandbox: no network, no home folder (only your toolchains, read-only), only the workspace writable");
+        } else {
+            self.notice("warning: the sandbox is OFF for this chat — commands you approve run as you, and can change or read anything you can, and use the network");
+        }
+    }
+
+    /// /sandbox tools on | off — the home toolchains inside the sandbox.
+    #[cfg(feature = "agent")]
+    fn sandbox_tools(&mut self, arg: &str) {
+        let idx = self.current;
+        let on = match arg {
+            "on" | "yes" | "true" => true,
+            "off" | "no" | "false" => false,
+            _ => return self.error("usage: /sandbox tools on | off — let sandboxed commands use (read-only) the toolchains in your home folder, like rustup, nvm or pyenv"),
+        };
+        if self.agent_busy() {
+            return self.set_flash("Wait for the agent to finish (Esc stops it)");
+        }
+        if let Some(ag) = &mut self.sessions[idx].agent {
+            ag.toolchains = on;
+        }
+        self.save_session_idx(idx);
+        if !on {
+            return self.notice(
+                "sandboxed commands now see nothing from your home folder — only system-wide tools",
+            );
+        }
+        let names = crate::agent::home_dir()
+            .map(|h| crate::agent::find_toolchains(&h).names(&h))
+            .unwrap_or_default();
+        self.notice(if names.is_empty() {
+            "sandboxed commands may use the toolchains in your home folder — none were found, though".to_string()
+        } else {
+            format!(
+                "sandboxed commands may use these toolchains from your home folder, read-only: {}",
+                names.join(", ")
+            )
+        });
+    }
+
+    /// /undo [force] — take back the agent's last file change.
+    #[cfg(feature = "agent")]
+    fn undo_command(&mut self, arg: &str) {
+        let idx = self.current;
+        let force = arg.eq_ignore_ascii_case("force");
+        if !arg.is_empty() && !force {
+            return self.error("usage: /undo [force] — take back the agent's last file change");
+        }
+        if self.agent_busy() {
+            return self.set_flash("Wait for the agent to finish (Esc stops it)");
+        }
+        let Some(entry) = self.sessions[idx].undo.last().cloned() else {
+            return self.notice("there are no agent changes to undo in this chat");
+        };
+        match crate::agent::undo_change(&entry, force) {
+            Ok(what) => {
+                self.sessions[idx].undo.pop();
+                let ws = self.sessions[idx]
+                    .agent
+                    .as_ref()
+                    .map(|a| a.workspace.clone());
+                let shown = ws
+                    .and_then(|w| {
+                        entry
+                            .path
+                            .strip_prefix(w)
+                            .ok()
+                            .map(|p| p.display().to_string())
+                    })
+                    .unwrap_or_else(|| entry.path.display().to_string());
+                // Tell the model too, so it doesn't assume its change is there.
+                self.agent_push_tool(
+                    idx,
+                    "undo",
+                    format!(
+                        "the user undid your change ({}): {shown} is back to how it was before it",
+                        entry.desc
+                    ),
+                );
+                self.set_flash(format!("undone: {what}"));
+                let left = self.sessions[idx].undo.len();
+                if left > 0 {
+                    self.notice(format!(
+                        "{left} more change(s) can be undone (/changes lists them)"
+                    ));
+                }
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// /changes — the agent's file changes in this chat.
+    #[cfg(feature = "agent")]
+    fn changes_command(&mut self) {
+        let idx = self.current;
+        let undo = &self.sessions[idx].undo;
+        if undo.is_empty() {
+            return self.notice(
+                "the agent hasn't changed any files in this chat (or they were all undone)",
+            );
+        }
+        let mut lines = vec![format!(
+            "agent changes in this chat, newest last ({}):",
+            undo.len()
+        )];
+        for e in undo {
+            lines.push(format!("  {}  {}", util::fmt_hm(e.ts), e.desc));
+        }
+        lines.push("/undo takes back the newest one".into());
+        self.notice(lines.join("\n"));
+    }
+
+    fn open_invite_picker(&mut self) {
+        let have: Vec<ModelSource> = self.cur().members.clone();
+        let items: Vec<ModelSource> = self
+            .cfg
+            .recent_models()
+            .into_iter()
+            .map(|m| m.source.clone())
+            .filter(|s| !have.contains(s))
+            .collect();
+        if items.is_empty() {
+            return self.set_flash("no other saved models — load one first (drop a .gguf or F4), or /invite <path or ollama name>");
+        }
+        self.modal = Some(Modal::Invite { items, sel: 0 });
+    }
+
+    // ------------------------------------------------------------ sessions
+
+    fn switch_session(&mut self, i: usize) {
+        if i >= self.sessions.len() {
+            return;
+        }
+        self.current = i;
+        self.scroll = 0;
+        self.cfg.last_session = Some(self.sessions[i].id.clone());
+        self.save_config();
+    }
+
+    fn cycle_session(&mut self, delta: isize) {
+        let n = self.sessions.len() as isize;
+        let i = (self.current as isize + delta).rem_euclid(n) as usize;
+        self.switch_session(i);
+        self.sidebar_sel = i;
+    }
+
+    fn new_session(&mut self, name: Option<String>) {
+        let name = name.unwrap_or_else(|| {
+            (1..)
+                .map(|n| format!("chat-{n}"))
+                .find(|c| !self.sessions.iter().any(|s| &s.name == c))
+                .unwrap_or_else(|| "chat".into())
+        });
+        let s = Session::new(name);
+        self.sessions.push(s);
+        let i = self.sessions.len() - 1;
+        self.save_session_idx(i);
+        self.switch_session(i);
+        self.sidebar_sel = i;
+    }
+
+    fn rename_session(&mut self, name: &str) {
+        let idx = self.current;
+        let name = sanitize_name(name);
+        let old = std::mem::replace(&mut self.sessions[idx].name, name.clone());
+        self.save_session_idx(idx);
+        self.notice(format!("#{old} is now known as #{name}"));
+    }
+
+    fn delete_session(&mut self, id: &str) {
+        if self.generation.as_ref().is_some_and(|g| g.session_id == id) {
+            self.stop_generation();
+        }
+        let Some(i) = self.sessions.iter().position(|s| s.id == id) else {
+            return;
+        };
+        let s = self.sessions.remove(i);
+        #[cfg(feature = "agent")]
+        {
+            let _ = std::fs::remove_dir_all(self.backup_dir(&s.id));
+        }
+        if let Err(e) = self.store.delete(&s.id) {
+            self.set_flash(format!("could not delete log file: {e}"));
+        }
+        if self.sessions.is_empty() {
+            self.sessions.push(Session::new("main"));
+            self.save_session_idx(0);
+        }
+        let cur = if self.current > i {
+            self.current - 1
+        } else {
+            self.current
+        };
+        self.switch_session(cur.min(self.sessions.len() - 1));
+        self.sidebar_sel = self.sidebar_sel.min(self.sidebar_len().saturating_sub(1));
+        self.set_flash(format!("deleted #{}", s.name));
+    }
+
+    fn export_log(&mut self) {
+        let s = self.cur();
+        let path = self.paths.logs.join(format!("{}-{}.log", s.name, s.id));
+        let text = s.to_log(&self.cfg.server.nick);
+        match std::fs::write(&path, text) {
+            Ok(()) => self.notice(format!("log exported to {}", path.display())),
+            Err(e) => self.error(format!("export failed: {e}")),
+        }
+    }
+
+    // ------------------------------------------------------------ history
+
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let pos = match self.hist_pos {
+            None => {
+                self.hist_draft = self.input.text();
+                self.history.len() - 1
+            }
+            Some(p) => p.saturating_sub(1),
+        };
+        self.hist_pos = Some(pos);
+        self.input.set(&self.history[pos]);
+    }
+
+    fn history_next(&mut self) {
+        let Some(p) = self.hist_pos else { return };
+        if p + 1 < self.history.len() {
+            self.hist_pos = Some(p + 1);
+            self.input.set(&self.history[p + 1]);
+        } else {
+            self.hist_pos = None;
+            let d = std::mem::take(&mut self.hist_draft);
+            self.input.set(&d);
+        }
+    }
+
+    // ------------------------------------------------------------ commands
+
+    fn run_command(&mut self, line: &str) {
+        let (cmd, arg) = match line.split_once(char::is_whitespace) {
+            Some((c, a)) => (c.to_ascii_lowercase(), a.trim()),
+            None => (line.to_ascii_lowercase(), ""),
+        };
+        match cmd.as_str() {
+            "help" | "h" | "?" => self.open_help(),
+            "load" | "open" => {
+                if arg.is_empty() {
+                    return self.error("usage: /load <path/to/model.gguf>");
+                }
+                match util::parse_dropped_gguf(arg) {
+                    Some(p) => self.open_gguf(p),
+                    None => self.error(format!("not an existing .gguf file: {arg}")),
+                }
+            }
+            "ollama" | "models" => {
+                if arg.is_empty() {
+                    self.open_ollama();
+                } else {
+                    self.open_load_form(ModelSource::Ollama(arg.to_string()));
+                }
+            }
+            "pull" => match arg {
+                "" => self.open_prompt(
+                    "Pull Ollama model",
+                    "Model name, e.g. llama3.2:3b",
+                    "",
+                    PromptPurpose::Pull,
+                ),
+                "cancel" | "stop" => {
+                    if self.backend.is_pulling() {
+                        self.backend.cancel_pull();
+                    } else {
+                        self.set_flash("no pull in progress");
+                    }
+                }
+                name => self.start_pull(name.to_string()),
+            },
+            "unload" => self.unload(),
+            "reload" => match self
+                .backend
+                .current_source()
+                .cloned()
+                .or_else(|| self.cfg.recent_models().first().map(|m| m.source.clone()))
+            {
+                Some(src) => self.do_load(src),
+                None => self.set_flash("no model to reload"),
+            },
+            "params" | "p" => self.open_current_params(),
+            "settings" | "set" | "config" => self.open_settings(),
+            "name" | "mnick" | "modelnick" => match self.backend.current_source().cloned() {
+                Some(src) => {
+                    let old = self.cfg.display_name(&src);
+                    let mut entry = self.cfg.models.remove(&src.key()).unwrap_or(SavedModel {
+                        source: src.clone(),
+                        params: ModelParams::default(),
+                        last_used: now_secs(),
+                    });
+                    entry.params.nickname = form::clean_nick(arg);
+                    self.cfg.models.insert(src.key(), entry);
+                    self.save_config();
+                    let new = self.cfg.display_name(&src);
+                    if old == new {
+                        self.set_flash(format!("the model is already called {new}"));
+                    } else {
+                        self.notice(format!("{old} is now known as {new}"));
+                    }
+                }
+                None => self.set_flash("no model loaded — load one, then /name <nickname>"),
+            },
+            "system" => match self.backend.current_source().cloned() {
+                Some(src) => {
+                    let mut entry = self.cfg.models.remove(&src.key()).unwrap_or(SavedModel {
+                        source: src.clone(),
+                        params: ModelParams::default(),
+                        last_used: now_secs(),
+                    });
+                    entry.params.system_prompt = arg.to_string();
+                    self.cfg.models.insert(src.key(), entry);
+                    self.save_config();
+                    self.notice(if arg.is_empty() {
+                        "system prompt cleared".to_string()
+                    } else {
+                        format!("system prompt set: {arg}")
+                    });
+                }
+                None => self.set_flash("no model loaded"),
+            },
+            "new" | "join" | "j" => {
+                self.new_session((!arg.is_empty()).then(|| arg.to_string()));
+            }
+            "rename" | "topic" => {
+                if arg.is_empty() {
+                    self.open_rename();
+                } else {
+                    self.rename_session(arg);
+                }
+            }
+            "delete" | "part" | "close" => {
+                let s = self.cur();
+                self.modal = Some(Modal::Confirm {
+                    text: format!("Delete session #{} and its log?", s.name),
+                    action: ConfirmAction::DeleteSession(s.id.clone()),
+                });
+            }
+            "clear" => {
+                self.modal = Some(Modal::Confirm {
+                    text: format!("Clear all messages in #{}?", self.cur().name),
+                    action: ConfirmAction::ClearSession,
+                });
+            }
+            "export" | "log" => self.export_log(),
+            "copy" | "yank" => match arg {
+                "" | "last" => self.copy_last_reply(),
+                "all" => {
+                    let text = self.cur().to_log(&self.cfg.server.nick);
+                    self.copy_text(&text);
+                }
+                n => match n.parse::<usize>() {
+                    // /copy N: the Nth most recent model reply
+                    Ok(k) if k > 0 => {
+                        let found = self
+                            .cur()
+                            .messages
+                            .iter()
+                            .rev()
+                            .filter(|m| m.role == Role::Assistant && !m.content.is_empty())
+                            .nth(k - 1)
+                            .map(|m| m.content.clone());
+                        match found {
+                            Some(t) => self.copy_text(&t),
+                            None => self.set_flash(format!("there is no reply #{k}")),
+                        }
+                    }
+                    _ => self.error("usage: /copy [all | N]   (N = Nth most recent reply)"),
+                },
+            },
+            "retry" | "regen" => self.retry(),
+            "agent" | "workspace" => self.agent_command(arg),
+            "mode" => self.mode_command(arg),
+            "sandbox" => self.sandbox_command(arg),
+            "undo" => self.undo_command(arg),
+            "changes" => self.changes_command(),
+            "steps" => match arg.parse::<u32>() {
+                Ok(n) if (1..=100).contains(&n) => {
+                    let idx = self.current;
+                    match &mut self.sessions[idx].agent {
+                        Some(ag) => {
+                            ag.max_steps = n;
+                            self.save_session_idx(idx);
+                            self.notice(format!("the agent may now take up to {n} tool steps per message"));
+                        }
+                        None => self.error("this isn't an agent chat — /agent <folder> makes it one"),
+                    }
+                }
+                _ => self.error("usage: /steps <1-100> — tool steps the agent may take per message"),
+            },
+            "permissions" | "perms" => {
+                let idx = self.current;
+                let ask = match arg.to_lowercase().as_str() {
+                    "ask" => true,
+                    "auto" => false,
+                    _ => return self.error("usage: /permissions ask | auto — ask before every tool call, or let read-only tools run"),
+                };
+                match &mut self.sessions[idx].agent {
+                    Some(ag) => {
+                        ag.ask = ask;
+                        if !ask {
+                            ag.always.clear();
+                        }
+                        self.save_session_idx(idx);
+                        self.notice(if ask {
+                            "the agent now asks before every tool call"
+                        } else {
+                            "read-only tools now run without asking"
+                        });
+                    }
+                    None => self.error("this isn't an agent chat — /agent <folder> makes it one"),
+                }
+            }
+            "invite" | "add" => {
+                if arg.is_empty() {
+                    self.open_invite_picker();
+                } else {
+                    match self.resolve_model_arg(arg) {
+                        Some(src) => self.invite(src),
+                        None => self.error(format!("no model called {arg} — use a saved model's name, a .gguf path, or ollama:<name>")),
+                    }
+                }
+            }
+            "kick" | "remove" => {
+                if arg.is_empty() {
+                    self.error("usage: /kick <member name>");
+                } else {
+                    self.kick(arg);
+                }
+            }
+            "party" | "members" => {
+                if arg.eq_ignore_ascii_case("off") {
+                    if self.generation.is_some() || self.pending.is_some() {
+                        return self.set_flash("Wait for the current replies to finish (Esc stops them)");
+                    }
+                    let idx = self.current;
+                    let members = std::mem::take(&mut self.sessions[idx].members);
+                    for m in members.iter().skip(1) {
+                        self.backend.remove(m, &self.cfg.server);
+                    }
+                    self.save_session_idx(idx);
+                    self.notice("this is a normal chat again (the first member stays loaded)");
+                } else {
+                    self.party_status();
+                }
+            }
+            "rounds" => match arg.parse::<u32>() {
+                Ok(n) if n <= 10 => {
+                    let idx = self.current;
+                    self.sessions[idx].rounds = n;
+                    self.save_session_idx(idx);
+                    self.notice(format!("after each of your messages, the models now talk for {} round(s)", n + 1));
+                }
+                _ => self.error("usage: /rounds <0-10> — extra rounds the models keep talking after everyone has replied"),
+            },
+            "gpu" | "gpus" => self.gpu_command(arg),
+            "stop" => {
+                if self.generation.is_some() {
+                    self.stop_generation();
+                }
+            }
+            "nick" => {
+                if arg.is_empty() {
+                    return self.error("usage: /nick <name>");
+                }
+                let old = std::mem::replace(
+                    &mut self.cfg.server.nick,
+                    arg.replace(char::is_whitespace, "_"),
+                );
+                self.save_config();
+                self.notice(format!("{old} is now known as {}", self.cfg.server.nick));
+            }
+            "sidebar" => self.sidebar_visible = !self.sidebar_visible,
+            "theme" | "colors" | "colours" => {
+                if arg.is_empty() {
+                    let list = crate::theme::NAMES.join(", ");
+                    self.notice(format!(
+                        "theme: {} — available: {list}",
+                        self.cfg.server.theme
+                    ));
+                } else if crate::theme::set(arg) {
+                    self.cfg.server.theme = crate::theme::th().name.to_string();
+                    self.save_config();
+                    self.set_flash(format!("theme set to {}", self.cfg.server.theme));
+                } else {
+                    self.error(format!(
+                        "unknown theme '{arg}' — choose one of {}",
+                        crate::theme::NAMES.join(", ")
+                    ));
+                }
+            }
+            "quit" | "exit" | "q" => self.should_quit = true,
+            other => self.error(format!("unknown command /{other} — type /help")),
+        }
+    }
+
+    pub fn shutdown(&mut self) {
+        if self.generation.is_some() {
+            self.stop_generation();
+        }
+        // A running agent command must not outlive the app.
+        if let Some(c) = self.agent_wait.take().and_then(|w| w.cancel) {
+            c.store(true, std::sync::atomic::Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        self.backend.shutdown(&self.cfg.server);
+        for i in 0..self.sessions.len() {
+            self.save_session_idx(i);
+        }
+        let _ = self.cfg.save(&self.paths.config);
+    }
+}
+
+/// Build the request context for a normal chat: system prompt plus as much
+/// recent history as fits in the context window.
+pub fn build_context(s: &Session, p: &ModelParams) -> Vec<ChatMsg> {
+    // The nickname goes into the system prompt, so the model knows its name in every session.
+    let nick = p.nickname.trim();
+    let system = match (nick.is_empty(), p.system_prompt.trim().is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => p.system_prompt.clone(),
+        (false, true) => format!("Your name is {nick}."),
+        (false, false) => format!("Your name is {nick}.\n\n{}", p.system_prompt),
+    };
+    assemble_context(s, p, system, |m| match m.role {
+        Role::User => Some(("user", m.content.clone())),
+        Role::Assistant => Some(("assistant", m.content.clone())),
+        _ => None,
+    })
+}
+
+/// Build the context for one member of a multiplayer chat. The speaker sees
+/// its own earlier replies as its own turns; everyone else's messages
+/// (the human's and the other models') arrive as "Name: text".
+pub fn build_party_context(
+    s: &Session,
+    speaker: &ModelSource,
+    p: &ModelParams,
+    user_nick: &str,
+    name_of: &dyn Fn(&ModelSource) -> String,
+) -> Vec<ChatMsg> {
+    let me = name_of(speaker);
+    let key = speaker.key();
+    let others: Vec<String> = s
+        .members
+        .iter()
+        .filter(|m| *m != speaker)
+        .map(name_of)
+        .collect();
+    let mut system = format!(
+        "You are {me}, one of several AI participants in a group chat with {user_nick} (the human){}. \
+         Messages from others are shown as \"Name: message\". Reply only as {me}, in your own voice. \
+         Talk to the others when it's useful, but never write lines for anyone else and don't start \
+         your reply with your own name.",
+        if others.is_empty() {
+            String::new()
+        } else {
+            format!(" and {}", others.join(", "))
+        }
+    );
+    if !p.system_prompt.trim().is_empty() {
+        system = format!("{system}\n\n{}", p.system_prompt);
+    }
+    assemble_context(s, p, system, |m| match m.role {
+        Role::User => Some((
+            "user",
+            format!("{}: {}", m.nick.as_deref().unwrap_or(user_nick), m.content),
+        )),
+        Role::Assistant => {
+            let mine = match &m.model {
+                Some(k) => *k == key,
+                None => m.nick.as_deref() == Some(me.as_str()),
+            };
+            if mine {
+                Some(("assistant", m.content.clone()))
+            } else {
+                Some((
+                    "user",
+                    format!("{}: {}", m.nick.as_deref().unwrap_or("model"), m.content),
+                ))
+            }
+        }
+        _ => None,
+    })
+}
+
+/// Generation options for an agent step: with the built-in engine, a grammar
+/// keeps tool calls valid once the model starts one.
+#[cfg(feature = "agent")]
+fn agent_opts(speaker: &ModelSource, mode: crate::session::AgentMode) -> GenOpts {
+    use crate::agent::{TOOL_CLOSE, TOOL_OPEN, grammar};
+    // For testing the loop with models that never call tools by themselves.
+    let force = std::env::var_os("CHAT_KILLER_AGENT_FORCE_TOOLS").is_some();
+    GenOpts {
+        grammar: matches!(speaker, ModelSource::Gguf(_)).then(|| grammar(mode)),
+        trigger: (!force).then(|| TOOL_OPEN.to_string()),
+        stop: vec![TOOL_CLOSE.to_string()],
+        special: true,
+    }
+}
+
+/// What an agent may do in each mode (for notices).
+#[cfg(feature = "agent")]
+fn mode_can(mode: crate::session::AgentMode) -> &'static str {
+    match mode {
+        crate::session::AgentMode::Read => "list, read and search files",
+        crate::session::AgentMode::Edit => "read, create and change files",
+        crate::session::AgentMode::Full => "read, create and change files, and run commands",
+    }
+}
+
+#[cfg(feature = "agent")]
+fn command_timeout(call: &crate::agent::ToolCall) -> u64 {
+    let v = call.args.get("timeout_secs");
+    v.and_then(|v| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+    })
+    .unwrap_or(crate::agent::DEFAULT_TIMEOUT)
+    .clamp(1, crate::agent::MAX_TIMEOUT)
+}
+
+/// Context for an agent chat: the tool-using system prompt, and tool results
+/// sent back as `<tool_response>` turns.
+#[cfg(feature = "agent")]
+pub fn build_agent_context(
+    s: &Session,
+    name: &str,
+    p: &ModelParams,
+    ag: &AgentSettings,
+) -> Vec<ChatMsg> {
+    let system =
+        crate::agent::system_prompt(name, &ag.workspace, &p.system_prompt, ag.mode, ag.sandbox);
+    assemble_context(s, p, system, |m| match m.role {
+        Role::User => Some(("user", m.content.clone())),
+        Role::Assistant => Some(("assistant", m.content.clone())),
+        Role::Tool => Some(("user", crate::agent::wrap_response(&m.content))),
+        _ => None,
+    })
+}
+
+/// System prompt plus as much recent history as fits in the context window,
+/// with consecutive same-role turns merged so strict chat templates (which
+/// require alternating roles) are satisfied.
+fn assemble_context(
+    s: &Session,
+    p: &ModelParams,
+    system: String,
+    map: impl Fn(&Message) -> Option<(&'static str, String)>,
+) -> Vec<ChatMsg> {
+    let ctx = if p.ctx_size > 0 {
+        p.ctx_size as usize
+    } else {
+        4096
+    };
+    let reserve = if p.max_tokens > 0 {
+        (p.max_tokens as usize).min(ctx / 2)
+    } else {
+        ctx / 4
+    };
+    // Conservative estimate: ~3 bytes per token plus per-message overhead.
+    let est = |t: &str| t.len() / 3 + 8;
+    let mut budget = ctx.saturating_sub(reserve).saturating_sub(est(&system));
+
+    let mut picked: Vec<ChatMsg> = Vec::new();
+    for m in s.messages.iter().rev() {
+        if m.content.trim().is_empty() {
+            continue;
+        }
+        let Some((role, content)) = map(m) else {
+            continue;
+        };
+        let cost = est(&content);
+        if cost > budget && !picked.is_empty() {
+            break;
+        }
+        budget = budget.saturating_sub(cost);
+        match picked.last_mut() {
+            Some(last) if last.role == role => {
+                last.content = format!("{content}\n\n{}", last.content);
+            }
+            _ => picked.push(ChatMsg { role, content }),
+        }
+    }
+    picked.reverse();
+    while picked.first().is_some_and(|m| m.role == "assistant") {
+        picked.remove(0);
+    }
+    if !system.trim().is_empty() {
+        picked.insert(
+            0,
+            ChatMsg {
+                role: "system",
+                content: system,
+            },
+        );
+    }
+    picked
+}
+
+/// Find a member by display name (case-insensitive; a unique prefix works).
+fn find_member(s: &Session, who: &str, name_of: &dyn Fn(&ModelSource) -> String) -> Option<usize> {
+    let who = who.trim().trim_start_matches('@').to_lowercase();
+    if who.is_empty() {
+        return None;
+    }
+    let names: Vec<String> = s
+        .members
+        .iter()
+        .map(|m| name_of(m).to_lowercase())
+        .collect();
+    if let Some(i) = names.iter().position(|n| *n == who) {
+        return Some(i);
+    }
+    let prefixed: Vec<usize> = (0..names.len())
+        .filter(|&i| names[i].starts_with(&who))
+        .collect();
+    (prefixed.len() == 1).then(|| prefixed[0])
+}
+
+/// If the message starts with "@Name", the member it addresses. Err holds
+/// the name when nobody matches; Ok(None) means no mention.
+fn mentioned_member(
+    s: &Session,
+    text: &str,
+    name_of: &dyn Fn(&ModelSource) -> String,
+) -> Result<Option<ModelSource>, String> {
+    let Some(rest) = text.trim_start().strip_prefix('@') else {
+        return Ok(None);
+    };
+    let word: String = rest
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != ',' && *c != ':')
+        .collect();
+    match find_member(s, &word, name_of) {
+        Some(i) => Ok(Some(s.members[i].clone())),
+        None => Err(word),
+    }
+}
+
+/// The turns after a message: the addressed member only, or every member
+/// in order, repeated for the session's extra rounds.
+fn party_turns(s: &Session, target: Option<ModelSource>) -> VecDeque<ModelSource> {
+    match target {
+        Some(m) => VecDeque::from([m]),
+        None => (0..=s.rounds)
+            .flat_map(|_| s.members.iter().cloned())
+            .collect(),
+    }
+}
+
+/// Remove a leading "Name:" that a model sometimes writes before its reply.
+fn strip_own_name(content: &mut String, name: &str) {
+    let t = content.trim_start();
+    if let Some(rest) = t
+        .get(..name.len())
+        .filter(|p| p.eq_ignore_ascii_case(name))
+        .and(t.get(name.len()..))
+        && let Some(after) = rest.strip_prefix(':')
+    {
+        *content = after.trim_start().to_string();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The whole approval path with a scripted model reply: preview, the
+    /// keys, the change on disk, /undo, commands, denial.
+    #[cfg(feature = "agent")]
+    #[test]
+    fn agent_approvals_end_to_end() {
+        use crate::session::AgentMode;
+        let root = std::env::temp_dir().join(format!("ck-app-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("src")).unwrap();
+        std::fs::write(
+            ws.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n",
+        )
+        .unwrap();
+        let paths = Paths {
+            config: root.join("config.json"),
+            sessions: root.join("sessions"),
+            logs: root.join("logs"),
+            engine_log: root.join("engine.log"),
+            ollama_log: root.join("ollama.log"),
+            root: root.clone(),
+        };
+        std::fs::create_dir_all(&paths.sessions).unwrap();
+        let mut app = App::new(paths);
+        let si = app.current;
+        let mut ag = AgentSettings::new(ws.canonicalize().unwrap());
+        ag.mode = AgentMode::Full;
+        ag.sandbox = crate::agent::bwrap_path().is_some();
+        app.sessions[si].agent = Some(ag);
+        let speaker = ModelSource::Gguf("/nonexistent/m.gguf".into());
+        let key = |app: &mut App, c: KeyCode| {
+            app.on_event(Event::Key(KeyEvent::new(c, KeyModifiers::NONE)))
+        };
+        let wait = |app: &mut App| {
+            let t = Instant::now();
+            while app.agent_wait.is_some() && t.elapsed() < Duration::from_secs(20) {
+                app.drain_backend();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(app.agent_wait.is_none(), "tool never finished");
+        };
+        let last_tool = |app: &App| {
+            app.sessions[si]
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Tool)
+                .map(|m| m.content.clone())
+                .unwrap_or_default()
+        };
+        let screen = |app: &mut App| {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 30)).unwrap();
+            term.draw(|f| crate::ui::draw(f, app)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1. edit_file: a diff is shown and nothing changes until "y".
+        let reply = r#"<tool_call>{"name": "edit_file", "arguments": {"path": "src/lib.rs", "old_text": "    a - b", "new_text": "    a + b"}}</tool_call>"#;
+        app.agent_after_reply(si, 0, speaker.clone(), reply);
+        let shot = screen(&mut app);
+        if let Ok(dir) = std::env::var("CK_SCREEN_DIR") {
+            std::fs::write(format!("{dir}/approve-edit.txt"), &shot).unwrap();
+        }
+        assert!(
+            shot.contains("Make this change?")
+                && shot.contains("-    a - b")
+                && shot.contains("+    a + b"),
+            "{shot}"
+        );
+        assert!(
+            std::fs::read_to_string(ws.join("src/lib.rs"))
+                .unwrap()
+                .contains("a - b")
+        );
+        key(&mut app, KeyCode::Char('y'));
+        wait(&mut app);
+        assert!(
+            std::fs::read_to_string(ws.join("src/lib.rs"))
+                .unwrap()
+                .contains("a + b")
+        );
+        assert!(
+            last_tool(&app).contains("changed src/lib.rs"),
+            "{}",
+            last_tool(&app)
+        );
+        assert_eq!(app.sessions[si].undo.len(), 1);
+
+        // 2. /undo puts it back and tells the model.
+        app.undo_command("");
+        assert!(
+            std::fs::read_to_string(ws.join("src/lib.rs"))
+                .unwrap()
+                .contains("a - b")
+        );
+        assert!(app.sessions[si].undo.is_empty());
+        assert!(last_tool(&app).contains("the user undid your change"));
+
+        // 3. write_file denied: nothing is created and the model is told.
+        let reply = r#"<tool_call>{"name": "write_file", "arguments": {"path": "notes/todo.md", "content": "- fix add\n"}}</tool_call>"#;
+        app.agent_after_reply(si, 0, speaker.clone(), reply);
+        assert!(matches!(app.modal, Some(Modal::Approve { .. })));
+        key(&mut app, KeyCode::Char('n'));
+        assert!(!ws.join("notes/todo.md").exists());
+        assert!(last_tool(&app).contains("denied"));
+
+        // 4. write_file outside the workspace never reaches the user.
+        let reply = r#"<tool_call>{"name": "write_file", "arguments": {"path": "../escape.txt", "content": "x"}}</tool_call>"#;
+        app.agent_after_reply(si, 0, speaker.clone(), reply);
+        assert!(app.modal.is_none() && last_tool(&app).contains("outside the workspace"));
+        assert!(!root.join("escape.txt").exists());
+
+        // 5. A command: previewed, approved, run (sandboxed when possible).
+        let reply = r#"<tool_call>{"name": "run_command", "arguments": {"command": "echo built > out.txt && cat out.txt"}}</tool_call>"#;
+        app.agent_after_reply(si, 0, speaker.clone(), reply);
+        let shot = screen(&mut app);
+        if let Ok(dir) = std::env::var("CK_SCREEN_DIR") {
+            std::fs::write(format!("{dir}/approve-command.txt"), &shot).unwrap();
+        }
+        assert!(
+            shot.contains("Run this command?") && shot.contains("$ echo built"),
+            "{shot}"
+        );
+        key(&mut app, KeyCode::Char('y'));
+        wait(&mut app);
+        let out = last_tool(&app);
+        assert!(
+            out.contains("built") && out.contains("exit code 0"),
+            "{out}"
+        );
+        assert!(ws.join("out.txt").exists());
+
+        // 6. Unsandboxed commands can't be "always" allowed.
+        app.sessions[si].agent.as_mut().unwrap().sandbox = false;
+        let reply =
+            r#"<tool_call>{"name": "run_command", "arguments": {"command": "true"}}</tool_call>"#;
+        app.agent_after_reply(si, 0, speaker.clone(), reply);
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Approve {
+                always_ok: false,
+                ..
+            })
+        ));
+        assert!(screen(&mut app).contains("NOT sandboxed"));
+        key(&mut app, KeyCode::Char('a'));
+        assert!(app.modal.is_some(), "'a' must do nothing here");
+        key(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none() && app.agent_wait.is_none());
+
+        // 7. Esc kills a running command.
+        let reply = r#"<tool_call>{"name": "run_command", "arguments": {"command": "sleep 30"}}</tool_call>"#;
+        app.agent_after_reply(si, 0, speaker.clone(), reply);
+        key(&mut app, KeyCode::Char('y'));
+        assert!(app.agent_wait.as_ref().is_some_and(|w| w.cancel.is_some()));
+        let t = Instant::now();
+        app.stop_generation();
+        assert!(app.agent_wait.is_none() && t.elapsed() < Duration::from_secs(2));
+
+        // 8. Read mode can't write.
+        app.sessions[si].agent.as_mut().unwrap().mode = AgentMode::Read;
+        let reply = r#"<tool_call>{"name": "write_file", "arguments": {"path": "x.txt", "content": "x"}}</tool_call>"#;
+        app.agent_after_reply(si, 0, speaker, reply);
+        assert!(app.modal.is_none() && last_tool(&app).contains("read mode"));
+        let server = app.cfg.server.clone();
+        app.backend.shutdown(&server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn context_merges_and_trims() {
+        let mut s = Session::new("t");
+        s.push(Message::new(Role::Assistant, "orphan", None));
+        s.push(Message::new(Role::User, "a", None));
+        s.push(Message::new(Role::Notice, "ignored", None));
+        s.push(Message::new(Role::User, "b", None));
+        s.push(Message::new(Role::Assistant, "c", None));
+        s.push(Message::new(Role::User, "d", None));
+        let ctx = build_context(&s, &ModelParams::default());
+        let roles: Vec<_> = ctx.iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "user"]);
+        assert_eq!(ctx[1].content, "a\n\nb");
+    }
+
+    #[test]
+    fn nickname_in_system_prompt() {
+        let mut s = Session::new("t");
+        s.push(Message::new(Role::User, "who are you?", None));
+        let p = ModelParams {
+            nickname: "Rosie".into(),
+            ..Default::default()
+        };
+        let ctx = build_context(&s, &p);
+        assert_eq!(ctx[0].role, "system");
+        assert!(ctx[0].content.starts_with("Your name is Rosie."));
+        assert!(ctx[0].content.ends_with(&p.system_prompt));
+        let p = ModelParams {
+            nickname: "Rosie".into(),
+            system_prompt: String::new(),
+            ..Default::default()
+        };
+        assert_eq!(build_context(&s, &p)[0].content, "Your name is Rosie.");
+    }
+
+    fn party() -> (Session, ModelSource, ModelSource) {
+        let a = ModelSource::Ollama("alpha".into());
+        let b = ModelSource::Ollama("beta".into());
+        let mut s = Session::new("p");
+        s.members = vec![a.clone(), b.clone()];
+        (s, a, b)
+    }
+
+    fn reply(by: &ModelSource, text: &str) -> Message {
+        let mut m = Message::new(Role::Assistant, text, Some(by.name()));
+        m.model = Some(by.key());
+        m
+    }
+
+    #[test]
+    fn party_context_is_per_speaker() {
+        let (mut s, a, b) = party();
+        s.push(Message::new(Role::User, "hi all", Some("john".into())));
+        s.push(reply(&a, "hello from alpha"));
+        s.push(reply(&b, "hello from beta"));
+        let name = |m: &ModelSource| m.name();
+        let p = ModelParams {
+            system_prompt: String::new(),
+            ..Default::default()
+        };
+        let ctx = build_party_context(&s, &b, &p, "john", &name);
+        let roles: Vec<_> = ctx.iter().map(|m| m.role).collect();
+        // beta sees: system, (john + alpha merged as user), its own reply as assistant
+        assert_eq!(roles, vec!["system", "user", "assistant"]);
+        assert!(ctx[0].content.contains("You are beta"));
+        assert!(ctx[0].content.contains("alpha"));
+        assert_eq!(ctx[1].content, "john: hi all\n\nalpha: hello from alpha");
+        assert_eq!(ctx[2].content, "hello from beta");
+        // alpha sees beta's reply as someone else's message
+        let ctx = build_party_context(&s, &a, &p, "john", &name);
+        assert_eq!(ctx.last().unwrap().role, "user");
+        assert_eq!(ctx.last().unwrap().content, "beta: hello from beta");
+    }
+
+    #[test]
+    fn mentions_and_turns() {
+        let (mut s, a, b) = party();
+        let name = |m: &ModelSource| m.name();
+        assert_eq!(
+            mentioned_member(&s, "@beta what do you think?", &name),
+            Ok(Some(b.clone()))
+        );
+        assert_eq!(mentioned_member(&s, "@al, go", &name), Ok(Some(a.clone())));
+        assert_eq!(mentioned_member(&s, "no mention", &name), Ok(None));
+        assert_eq!(
+            mentioned_member(&s, "@gamma hi", &name),
+            Err("gamma".into())
+        );
+        assert_eq!(
+            party_turns(&s, None),
+            VecDeque::from([a.clone(), b.clone()])
+        );
+        s.rounds = 1;
+        assert_eq!(party_turns(&s, None).len(), 4);
+        assert_eq!(party_turns(&s, Some(b.clone())), VecDeque::from([b]));
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn agent_context_wraps_tool_results() {
+        let mut s = Session::new("a");
+        s.agent = Some(AgentSettings::new("/tmp".into()));
+        s.push(Message::new(Role::User, "what's in here?", None));
+        s.push(Message::new(
+            Role::Assistant,
+            "<tool_call>\n{\"name\": \"list_dir\", \"arguments\": {}}\n</tool_call>",
+            None,
+        ));
+        s.push(Message::new(
+            Role::Tool,
+            ". (1 entries)\n  a.txt",
+            Some("list_dir".into()),
+        ));
+        s.push(Message::new(Role::Notice, "not for the model", None));
+        let p = ModelParams {
+            system_prompt: String::new(),
+            ..Default::default()
+        };
+        let ag = s.agent.clone().unwrap();
+        let ctx = build_agent_context(&s, "Rosie", &p, &ag);
+        let roles: Vec<_> = ctx.iter().map(|m| m.role).collect();
+        assert_eq!(roles, vec!["system", "user", "assistant", "user"]);
+        assert!(ctx[0].content.contains("<tools>") && ctx[0].content.contains("\"read_file\""));
+        assert!(ctx[2].content.contains("<tool_call>"));
+        assert_eq!(
+            ctx[3].content,
+            "<tool_response>\n. (1 entries)\n  a.txt\n</tool_response>"
+        );
+    }
+
+    #[test]
+    fn strips_own_name_prefix() {
+        let mut t = "Rosie: hello there".to_string();
+        strip_own_name(&mut t, "Rosie");
+        assert_eq!(t, "hello there");
+        let mut t = "Rosie is a name".to_string();
+        strip_own_name(&mut t, "Rosie");
+        assert_eq!(t, "Rosie is a name");
+    }
+
+    #[test]
+    fn context_respects_budget() {
+        let mut s = Session::new("t");
+        for i in 0..200 {
+            s.push(Message::new(
+                Role::User,
+                "x".repeat(300) + &i.to_string(),
+                None,
+            ));
+            s.push(Message::new(Role::Assistant, "y".repeat(300), None));
+        }
+        s.push(Message::new(Role::User, "last", None));
+        let p = ModelParams {
+            ctx_size: 2048,
+            system_prompt: String::new(),
+            ..Default::default()
+        };
+        let ctx = build_context(&s, &p);
+        let total: usize = ctx.iter().map(|m| m.content.len() / 3 + 8).sum();
+        assert!(total <= 2048);
+        assert_eq!(ctx.last().unwrap().content, "last");
+        assert_eq!(ctx.first().unwrap().role, "user");
+    }
+}

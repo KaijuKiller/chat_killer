@@ -1,0 +1,3 @@
+[env]
+# Build options for the bundled llama.cpp (see packaging/llama-options.cmake).
+CMAKE_PROJECT_INCLUDE_BEFORE = { value = "packaging/llama-options.cmake", relative = true }

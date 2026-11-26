@@ -1,0 +1,212 @@
+//! Persistent configuration: server settings and saved per-model parameters.
+
+use crate::backend::ModelSource;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub struct Paths {
+    pub root: PathBuf,
+    pub config: PathBuf,
+    pub sessions: PathBuf,
+    pub logs: PathBuf,
+    /// Output of the built-in llama.cpp engine (rewritten each run).
+    pub engine_log: PathBuf,
+    /// Output of a private Ollama server, if chat_killer started one.
+    pub ollama_log: PathBuf,
+}
+
+impl Paths {
+    pub fn discover() -> io::Result<Self> {
+        let root = if let Some(dir) = std::env::var_os("CHAT_KILLER_HOME").filter(|v| !v.is_empty())
+        {
+            PathBuf::from(dir)
+        } else if cfg!(windows) {
+            std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .or_else(crate::util::home_dir)
+                .ok_or_else(|| io::Error::other("cannot determine APPDATA directory"))?
+                .join("chat_killer")
+        } else if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            PathBuf::from(xdg).join("chat_killer")
+        } else {
+            crate::util::home_dir()
+                .ok_or_else(|| {
+                    io::Error::other("cannot determine home directory (set CHAT_KILLER_HOME)")
+                })?
+                .join(".local/share/chat_killer")
+        };
+        let paths = Paths {
+            config: root.join("config.json"),
+            sessions: root.join("sessions"),
+            logs: root.join("logs"),
+            // Each program keeps its own log, so both can run at once.
+            engine_log: root.join(if cfg!(feature = "agent") {
+                "engine-agent.log"
+            } else {
+                "engine.log"
+            }),
+            ollama_log: root.join("ollama.log"),
+            root,
+        };
+        fs::create_dir_all(&paths.sessions)?;
+        fs::create_dir_all(&paths.logs)?;
+        Ok(paths)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ServerSettings {
+    pub nick: String,
+    pub theme: String,
+    /// Where GGUF models run: "auto", "cpu", or a GPU's name.
+    pub gpu: String,
+    pub startup_timeout_secs: u64,
+    pub ollama_url: String,
+    pub ollama_keep_alive: String,
+    /// Start a private `ollama serve` when no Ollama server is running.
+    pub ollama_autostart: bool,
+    pub ollama_bin: String,
+    pub mouse: bool,
+}
+
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self {
+            nick: std::env::var("USER")
+                .or_else(|_| std::env::var("USERNAME"))
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "you".into()),
+            theme: "crimson".into(),
+            gpu: "auto".into(),
+            startup_timeout_secs: 180,
+            ollama_url: "http://127.0.0.1:11434".into(),
+            ollama_keep_alive: "30m".into(),
+            ollama_autostart: true,
+            ollama_bin: "ollama".into(),
+            mouse: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelParams {
+    /// Optional nickname: shown in chat, and the model is told its name.
+    pub nickname: String,
+    pub system_prompt: String,
+    pub temperature: f64,
+    pub top_p: f64,
+    pub top_k: i64,
+    pub min_p: f64,
+    pub repeat_penalty: f64,
+    /// -1 = unlimited
+    pub max_tokens: i64,
+    /// -1 = random
+    pub seed: i64,
+    pub ctx_size: i64,
+    /// -1 = backend default
+    pub gpu_layers: i64,
+    /// 0 = backend default
+    pub threads: i64,
+}
+
+impl Default for ModelParams {
+    fn default() -> Self {
+        Self {
+            nickname: String::new(),
+            system_prompt: "You are a helpful assistant.".into(),
+            temperature: 0.8,
+            top_p: 0.95,
+            top_k: 40,
+            min_p: 0.05,
+            repeat_penalty: 1.1,
+            max_tokens: -1,
+            seed: -1,
+            ctx_size: 4096,
+            gpu_layers: -1,
+            threads: 0,
+        }
+    }
+}
+
+impl ModelParams {
+    /// Parameters that require the model to be reloaded to take effect.
+    pub fn load_time_differs(&self, other: &ModelParams) -> bool {
+        self.ctx_size != other.ctx_size
+            || self.gpu_layers != other.gpu_layers
+            || self.threads != other.threads
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SavedModel {
+    pub source: ModelSource,
+    pub params: ModelParams,
+    #[serde(default)]
+    pub last_used: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub server: ServerSettings,
+    pub models: BTreeMap<String, SavedModel>,
+    pub last_session: Option<String>,
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        match fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map_err(|e| format!("{}: {e} (fix or delete the file to reset)", path.display())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let json = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
+        write_atomic(path, json.as_bytes())
+    }
+
+    pub fn params_for(&self, source: &ModelSource) -> ModelParams {
+        self.models
+            .get(&source.key())
+            .map(|m| m.params.clone())
+            .unwrap_or_default()
+    }
+
+    /// The model's nickname if it has one, otherwise its file / Ollama name.
+    pub fn display_name(&self, source: &ModelSource) -> String {
+        self.models
+            .get(&source.key())
+            .map(|m| m.params.nickname.trim())
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| source.name())
+    }
+
+    /// Saved models, most recently used first.
+    pub fn recent_models(&self) -> Vec<&SavedModel> {
+        let mut v: Vec<&SavedModel> = self.models.values().collect();
+        v.sort_by(|a, b| {
+            b.last_used
+                .cmp(&a.last_used)
+                .then_with(|| a.source.name().cmp(&b.source.name()))
+        });
+        v
+    }
+}
+
+/// Write a file atomically (write temp file, then rename over the target).
+pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, path)
+}

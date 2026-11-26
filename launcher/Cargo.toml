@@ -1,0 +1,15 @@
+[package]
+name = "chat_killer_launcher"
+version = "0.6.2"
+edition = "2024"
+description = "Single-file launcher for chat_killer: unpacks the bundled app once, then runs it"
+license = "MIT"
+repository = "https://github.com/KaijuKiller/chat_killer"
+publish = false
+
+[[bin]]
+name = "chat_killer_launcher"
+path = "src/main.rs"
+
+[dependencies]
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }

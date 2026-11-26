@@ -1,0 +1,48 @@
+[package]
+name = "chat_killer"
+version = "0.6.2"
+edition = "2024"
+description = "IRC-style terminal chat client for local LLMs, with a built-in llama.cpp engine and Ollama support"
+license = "MIT"
+repository = "https://github.com/KaijuKiller/chat_killer"
+
+[dependencies]
+llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["openmp", "common"] }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm", "std", "layout-cache"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+unicode-width = "0.2"
+ureq = { version = "3.5", default-features = false }
+
+[features]
+# GPU acceleration for the built-in engine (pick one when building):
+#   cargo build --release --features vulkan
+cuda = ["llama-cpp-2/cuda"]
+vulkan = ["llama-cpp-2/vulkan"]
+rocm = ["llama-cpp-2/rocm"]
+metal = ["llama-cpp-2/metal"]
+# Prebuilt-release layout: llama.cpp as shared libraries with every CPU
+# variant plus Vulkan, picked at runtime from the `lib/` folder next to the
+# executable. Used by packaging/build-release.sh.
+bundle = ["llama-cpp-2/dynamic-backends", "llama-cpp-2/vulkan"]
+# The agent build (chat_killer-agent): models can use tools to read files in
+# a workspace folder. The normal build contains none of this.
+agent = []
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[workspace]
+members = ["launcher"]
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+# Newer llama.cpp than the published llama-cpp-sys-2 bundles (needed for new
+# model architectures such as Inkling 2). See vendor/llama-cpp-sys-2/LLAMA_CPP_COMMIT.
+[patch.crates-io]
+llama-cpp-sys-2 = { path = "vendor/llama-cpp-sys-2" }
+# Small fixes so the Rust bindings build against that newer llama.cpp.
+llama-cpp-2 = { path = "vendor/llama-cpp-2" }

@@ -1,0 +1,1535 @@
+//! Rendering. Everything is laid out from the current terminal size on every
+//! frame, so the interface reflows automatically when the window is resized.
+
+use crate::app::{App, Focus, Modal};
+use crate::backend::{ModelSource, SlotState};
+use crate::form::Form;
+use crate::select::LineMeta;
+use crate::session::{Role, Session};
+use crate::theme::th;
+use crate::util::{self, Join, fmt_hm, str_width, truncate, wrap_joined};
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Wrap,
+};
+
+// Fixed colours shared by every theme; accents come from `theme::th()`.
+const BG: Color = Color::Black;
+const FG: Color = Color::Indexed(252);
+const DIM: Color = Color::Indexed(243);
+const WHITE: Color = Color::Indexed(231);
+
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+fn s(fg: Color) -> Style {
+    Style::new().fg(fg)
+}
+
+fn spinner(app: &App) -> &'static str {
+    SPINNER[app.tick % SPINNER.len()]
+}
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    f.render_widget(Block::new().style(Style::new().bg(BG).fg(FG)), area);
+    if area.width < 24 || area.height < 5 {
+        f.render_widget(
+            Paragraph::new("window too small")
+                .style(s(th().bright))
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
+
+    let [top, middle, status, input] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
+    draw_topic(f, app, top);
+    let chat_area = if app.sidebar_shown(area.width) {
+        let w = (area.width * 22 / 100).clamp(18, 34).min(area.width / 2);
+        let [sb, chat] =
+            Layout::horizontal([Constraint::Length(w), Constraint::Min(1)]).areas(middle);
+        draw_sidebar(f, app, sb);
+        chat
+    } else {
+        app.hit.sessions = Rect::default();
+        app.hit.models = Rect::default();
+        middle
+    };
+    draw_chat(f, app, chat_area);
+    draw_status(f, app, status);
+    draw_input(f, app, input);
+
+    if app.modal.is_some() {
+        draw_modal(f, app, area);
+    }
+}
+
+// ---------------------------------------------------------------- top bar
+
+fn draw_topic(f: &mut Frame, app: &App, area: Rect) {
+    let bar = Style::new().bg(th().dark).fg(FG);
+    let mut spans = vec![
+        Span::styled(
+            format!(" {} ", util::APP_NAME),
+            Style::new()
+                .bg(th().accent)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(" {}{} ", app.cur().marker(), app.cur().name),
+            Style::new().fg(WHITE).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("│ ", s(th().mid)),
+    ];
+    let session = app.cur();
+    if session.is_party() {
+        // Multiplayer: every member with its state.
+        for (i, m) in session.members.iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::styled(", ", s(DIM)));
+            }
+            let speaking = app.generation.as_ref().is_some_and(|g| &g.speaker == m);
+            let (dot, style) = match app.backend.slot(m) {
+                Some(sl) if sl.is_ready() && speaking => {
+                    (spinner(app).to_string(), Style::new().fg(th().bright))
+                }
+                Some(sl) if sl.is_ready() => ("●".into(), Style::new().fg(th().bright)),
+                Some(_) => (spinner(app).to_string(), Style::new().fg(DIM)),
+                None => ("○".into(), Style::new().fg(DIM)),
+            };
+            spans.push(Span::styled(format!("{dot} "), style));
+            spans.push(Span::styled(
+                app.cfg.display_name(m),
+                Style::new().fg(WHITE).add_modifier(Modifier::BOLD),
+            ));
+        }
+        let rounds = if session.rounds > 0 {
+            format!(" · +{} rounds", session.rounds)
+        } else {
+            String::new()
+        };
+        spans.push(Span::styled(format!("  [multiplayer{rounds}]"), s(DIM)));
+    } else {
+        match app.backend.slots.first() {
+            None => spans.push(Span::styled(
+                "no model loaded — drop a .gguf here or press F4 for Ollama",
+                s(DIM),
+            )),
+            Some(sl) if !sl.is_ready() => {
+                let SlotState::Loading { since } = sl.state else {
+                    unreachable!()
+                };
+                spans.push(Span::styled(
+                    format!(
+                        "{} loading {} [{}] {}s",
+                        spinner(app),
+                        app.cfg.display_name(&sl.source),
+                        sl.source.kind(),
+                        since.elapsed().as_secs()
+                    ),
+                    s(th().bright),
+                ));
+            }
+            Some(sl) => {
+                let source = &sl.source;
+                let p = app.cfg.params_for(source);
+                spans.push(Span::styled("● ", s(th().bright)));
+                let display = app.cfg.display_name(source);
+                let real = source.name();
+                spans.push(Span::styled(
+                    display.clone(),
+                    Style::new().fg(WHITE).add_modifier(Modifier::BOLD),
+                ));
+                if display != real {
+                    spans.push(Span::styled(format!(" ({real})"), s(DIM)));
+                }
+                spans.push(Span::styled(
+                    format!(
+                        " [{}] ctx {} · temp {} · top-p {}",
+                        source.kind(),
+                        p.ctx_size,
+                        p.temperature,
+                        p.top_p
+                    ),
+                    s(DIM),
+                ));
+                if app.backend.slots.len() > 1 {
+                    spans.push(Span::styled(
+                        format!(" +{} more loaded", app.backend.slots.len() - 1),
+                        s(DIM),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(ag) = &session.agent {
+        let ws = match util::home_dir() {
+            Some(h) if ag.workspace.starts_with(&h) => {
+                format!(
+                    "~/{}",
+                    ag.workspace
+                        .strip_prefix(&h)
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default()
+                )
+            }
+            _ => ag.workspace.display().to_string(),
+        };
+        let ask = if ag.ask { " · asks first" } else { "" };
+        let sandbox = match (ag.mode, ag.sandbox) {
+            (crate::session::AgentMode::Full, false) => " · NO SANDBOX",
+            _ => "",
+        };
+        spans.push(Span::styled(
+            format!("  [agent: {ws} · {}{ask}{sandbox}]", ag.mode.name()),
+            s(th().bright),
+        ));
+    }
+    let used: usize = spans.iter().map(|sp| sp.width()).sum();
+    let help = " F1 help ";
+    if used + help.len() < area.width as usize {
+        spans.push(Span::raw(
+            " ".repeat(area.width as usize - used - help.len()),
+        ));
+        spans.push(Span::styled(help, s(DIM)));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).style(bar), area);
+}
+
+// ---------------------------------------------------------------- sidebar
+
+fn header(title: &str, active: bool, width: u16) -> Paragraph<'static> {
+    let style = if active {
+        Style::new()
+            .bg(th().accent)
+            .fg(Color::Black)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::new()
+            .bg(th().dark)
+            .fg(th().bright)
+            .add_modifier(Modifier::BOLD)
+    };
+    let text = format!(" {title}");
+    let pad = (width as usize).saturating_sub(str_width(&text));
+    Paragraph::new(Line::from(format!("{text}{}", " ".repeat(pad)))).style(style)
+}
+
+fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
+    let block = Block::new()
+        .borders(Borders::RIGHT)
+        .border_style(s(th().mid));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let focused = app.focus == Focus::Sidebar;
+    let n_sessions = app.sessions.len();
+    let n_models = app.cfg.models.len();
+    let models_h = ((n_models.max(1) as u16) + 1).min((inner.height / 3).max(2));
+    let [sess_area, gap, models_area] = Layout::vertical([
+        Constraint::Min(2),
+        Constraint::Length(1),
+        Constraint::Length(models_h),
+    ])
+    .areas(inner);
+    let _ = gap;
+    let w = inner.width as usize;
+
+    // Sessions
+    let [sh, sl] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(sess_area);
+    let sel_in_sessions = focused && app.sidebar_sel < n_sessions;
+    f.render_widget(header("SESSIONS", sel_in_sessions, sh.width), sh);
+    let gen_sid = app.generation.as_ref().map(|g| g.session_id.clone());
+    let items: Vec<ListItem> = app
+        .sessions
+        .iter()
+        .enumerate()
+        .map(|(i, sess)| {
+            let count = format!("{}", sess.chat_count());
+            let busy = gen_sid.as_deref() == Some(sess.id.as_str());
+            let num = if i < 10 {
+                format!("{} ", (i + 1) % 10)
+            } else {
+                "  ".into()
+            };
+            let marker = if busy { spinner(app) } else { sess.marker() };
+            let name_w = w.saturating_sub(count.len() + num.len() + 3);
+            let name = truncate(&sess.name, name_w);
+            let pad = w.saturating_sub(num.len() + 1 + str_width(&name) + count.len() + 1);
+            let name_style = if i == app.current {
+                Style::new().fg(th().bright).add_modifier(Modifier::BOLD)
+            } else {
+                s(FG)
+            };
+            ListItem::new(Line::from(vec![
+                Span::styled(num, s(DIM)),
+                Span::styled(
+                    marker.to_string(),
+                    s(if busy { th().bright } else { th().accent }),
+                ),
+                Span::styled(name, name_style),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(count, s(DIM)),
+            ]))
+        })
+        .collect();
+    app.sessions_state.select(Some(if sel_in_sessions {
+        app.sidebar_sel
+    } else {
+        app.current
+    }));
+    let hl = if sel_in_sessions {
+        Style::new().bg(th().accent).fg(Color::Black)
+    } else {
+        Style::new().bg(th().dark)
+    };
+    f.render_stateful_widget(
+        List::new(items).highlight_style(hl),
+        sl,
+        &mut app.sessions_state,
+    );
+    app.hit.sessions = sl;
+
+    // Saved models
+    let [mh, ml] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(models_area);
+    let sel_in_models = focused && app.sidebar_sel >= n_sessions;
+    f.render_widget(header("MODELS", sel_in_models, mh.width), mh);
+    let loaded = app.backend.current_source().cloned();
+    let recent: Vec<ModelSource> = app
+        .cfg
+        .recent_models()
+        .iter()
+        .map(|m| m.source.clone())
+        .collect();
+    if recent.is_empty() {
+        f.render_widget(Paragraph::new(" drop a .gguf / F4").style(s(DIM)), ml);
+    } else {
+        let items: Vec<ListItem> = recent
+            .iter()
+            .map(|src| {
+                let is_loaded = app.backend.slot(src).is_some();
+                let tag = if matches!(src, ModelSource::Gguf(_)) {
+                    "g"
+                } else {
+                    "o"
+                };
+                let name = truncate(&app.cfg.display_name(src), w.saturating_sub(4));
+                ListItem::new(Line::from(vec![
+                    Span::styled(if is_loaded { "● " } else { "  " }, s(th().bright)),
+                    Span::styled(
+                        name,
+                        if is_loaded {
+                            Style::new().fg(WHITE).add_modifier(Modifier::BOLD)
+                        } else {
+                            s(FG)
+                        },
+                    ),
+                    Span::styled(format!(" {tag}"), s(DIM)),
+                ]))
+            })
+            .collect();
+        let selected = if sel_in_models {
+            Some(app.sidebar_sel - n_sessions)
+        } else {
+            loaded
+                .as_ref()
+                .and_then(|l| recent.iter().position(|r| r == l))
+        };
+        app.models_state.select(selected);
+        let hl = if sel_in_models {
+            Style::new().bg(th().accent).fg(Color::Black)
+        } else {
+            Style::new().bg(th().dark)
+        };
+        f.render_stateful_widget(
+            List::new(items).highlight_style(hl),
+            ml,
+            &mut app.models_state,
+        );
+    }
+    app.hit.models = ml;
+}
+
+// ---------------------------------------------------------------- chat
+
+fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
+    app.hit.chat = area;
+    app.page_height = area.height as usize;
+    let session = &app.sessions[app.current];
+    if session.messages.is_empty() {
+        app.chat_meta.clear();
+        app.selection = None;
+        draw_welcome(f, app, area);
+        return;
+    }
+    let width = area.width.saturating_sub(1).max(1) as usize; // last column: scrollbar
+    let streaming = app
+        .generation
+        .as_ref()
+        .filter(|g| g.session_id == session.id)
+        .map(|g| g.msg_index);
+    let (lines, meta) = build_lines(session, width, &app.cfg.server.nick, streaming, app.tick);
+
+    let h = area.height as usize;
+    let total = lines.len();
+    let max_scroll = total.saturating_sub(h);
+    app.scroll = app.scroll.min(max_scroll);
+    let end = total - app.scroll;
+    let start = end.saturating_sub(h);
+    let visible: Vec<Line> = lines[start..end].to_vec();
+    let pad = (h - visible.len()) as u16; // bottom-align like an IRC client
+    let text_area = Rect {
+        x: area.x,
+        y: area.y + pad,
+        width: width as u16,
+        height: area.height - pad,
+    };
+    f.render_widget(Paragraph::new(visible), text_area);
+
+    // Selection: drop it if the layout changed, then paint the highlight.
+    let layout_key = (session.id.clone(), width);
+    if app.chat_layout != layout_key {
+        app.chat_layout = layout_key;
+        app.selection = None;
+    }
+    if let Some(sel) = &app.selection {
+        let buf = f.buffer_mut();
+        for (row, line) in (start..end).enumerate() {
+            if let Some((from, to)) = sel.cols_on(line, &meta[line]) {
+                for x in from..to.min(width) {
+                    if let Some(cell) =
+                        buf.cell_mut((text_area.x + x as u16, text_area.y + row as u16))
+                    {
+                        cell.set_style(Style::new().bg(th().accent).fg(Color::Black));
+                    }
+                }
+            }
+        }
+    }
+    app.chat_meta = meta;
+    app.chat_view = crate::app::ChatView {
+        start,
+        y0: text_area.y,
+        x0: text_area.x,
+    };
+
+    if total > h {
+        let mut state = ScrollbarState::new(max_scroll)
+            .position(max_scroll - app.scroll)
+            .viewport_content_length(h);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .track_style(s(th().dark))
+                .thumb_style(s(th().accent)),
+            area,
+            &mut state,
+        );
+    }
+}
+
+fn build_lines(
+    session: &Session,
+    width: usize,
+    user_nick: &str,
+    streaming: Option<usize>,
+    tick: usize,
+) -> (Vec<Line<'static>>, Vec<LineMeta>) {
+    let narrow = width < 56;
+    let nick_w = if narrow {
+        0
+    } else {
+        session
+            .messages
+            .iter()
+            .filter(|m| matches!(m.role, Role::User | Role::Assistant))
+            .map(|m| str_width(m.nick.as_deref().unwrap_or(user_nick)))
+            .max()
+            .unwrap_or(4)
+            .clamp(4, 16)
+    };
+
+    let mut out = Vec::new();
+    let mut metas = Vec::new();
+    for (i, m) in session.messages.iter().enumerate() {
+        let ts = Span::styled(format!("{} ", fmt_hm(m.ts)), s(DIM));
+        let (prefix, text_style): (Vec<Span<'static>>, Style) = match m.role {
+            Role::User | Role::Assistant => {
+                let nick = m.nick.clone().unwrap_or_else(|| {
+                    if m.role == Role::User {
+                        user_nick.to_string()
+                    } else {
+                        "model".into()
+                    }
+                });
+                let nick = truncate(&nick, if narrow { 12 } else { nick_w });
+                let padded = format!(
+                    "{}{nick}",
+                    " ".repeat(nick_w.saturating_sub(str_width(&nick)))
+                );
+                let nick_style = if m.role == Role::User {
+                    Style::new().fg(WHITE).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().fg(th().bright).add_modifier(Modifier::BOLD)
+                };
+                (
+                    vec![
+                        ts,
+                        Span::styled("<", s(th().mid)),
+                        Span::styled(padded, nick_style),
+                        Span::styled("> ", s(th().mid)),
+                    ],
+                    s(if m.role == Role::User {
+                        FG
+                    } else {
+                        Color::Indexed(255)
+                    }),
+                )
+            }
+            Role::Notice => (
+                vec![
+                    ts,
+                    Span::styled(
+                        "-!- ",
+                        Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
+                    ),
+                ],
+                s(DIM),
+            ),
+            Role::Error => (
+                vec![
+                    ts,
+                    Span::styled(
+                        "-!- ",
+                        Style::new().fg(th().bright).add_modifier(Modifier::BOLD),
+                    ),
+                ],
+                s(th().bright),
+            ),
+            Role::Tool => (
+                vec![
+                    ts,
+                    Span::styled(
+                        "-*- ",
+                        Style::new().fg(th().accent).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{}: ", m.nick.as_deref().unwrap_or("tool")),
+                        Style::new().fg(th().bright),
+                    ),
+                ],
+                s(DIM),
+            ),
+        };
+        let prefix_w: usize = prefix.iter().map(|sp| sp.width()).sum();
+        let hanging = width.saturating_sub(prefix_w) >= 16;
+        let indent = if hanging { prefix_w } else { 2 };
+        let avail = width.saturating_sub(indent).max(1);
+
+        let mut content = match m.role {
+            Role::Tool => tool_result_preview(&m.content),
+            Role::Assistant => tool_call_display(&m.content),
+            _ => m.content.clone(),
+        };
+        if streaming == Some(i) {
+            content.push(if tick % 4 < 2 { '▌' } else { ' ' });
+        }
+
+        let prefix_text: String = prefix.iter().map(|sp| sp.content.as_ref()).collect();
+        let mut first = true;
+        if !hanging {
+            out.push(Line::from(prefix.clone()));
+            metas.push(LineMeta {
+                text: prefix_text.clone(),
+                content_col: prefix_w,
+                join: Join::NewLine,
+                msg: i,
+                first: true,
+            });
+            first = false;
+        }
+        let mut in_code = false;
+        for para in content.split('\n') {
+            let fence = para.trim_start().starts_with("```");
+            let style = if in_code || fence {
+                s(th().code)
+            } else {
+                text_style
+            };
+            if fence {
+                in_code = !in_code;
+            }
+            for (wl, join) in wrap_joined(para, avail) {
+                let lead = if first {
+                    prefix_text.clone()
+                } else {
+                    " ".repeat(indent)
+                };
+                let mut plain = format!("{lead}{wl}");
+                if streaming == Some(i) {
+                    plain = plain.replace('\u{258C}', "");
+                }
+                metas.push(LineMeta {
+                    text: plain,
+                    content_col: if first { prefix_w } else { indent },
+                    join: if first { Join::NewLine } else { join },
+                    msg: i,
+                    first,
+                });
+                let mut spans = if first {
+                    prefix.clone()
+                } else {
+                    vec![Span::raw(" ".repeat(indent))]
+                };
+                first = false;
+                spans.push(Span::styled(wl, style));
+                out.push(Line::from(spans));
+            }
+        }
+    }
+    (out, metas)
+}
+
+/// Lines of a tool result shown in the chat (the model gets all of it).
+const TOOL_PREVIEW_LINES: usize = 4;
+
+fn tool_result_preview(content: &str) -> String {
+    let lines: Vec<&str> = content.lines().collect();
+    if lines.len() <= TOOL_PREVIEW_LINES + 1 {
+        return content.to_string();
+    }
+    format!(
+        "{}\n… +{} more lines",
+        lines[..TOOL_PREVIEW_LINES].join("\n"),
+        lines.len() - TOOL_PREVIEW_LINES
+    )
+}
+
+/// An agent reply that calls a tool: the model's own words, then one line
+/// naming the call instead of the raw JSON.
+fn tool_call_display(content: &str) -> String {
+    let Some(start) = content.find("<tool_call>") else {
+        return content.to_string();
+    };
+    let before = content[..start].trim_end();
+    let body = &content[start + "<tool_call>".len()..];
+    let body = body.split("</tool_call>").next().unwrap_or("").trim();
+    let call = match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(v) => {
+            let name = v["name"].as_str().unwrap_or("?").to_string();
+            let args = v["arguments"]
+                .as_object()
+                .map(|o| {
+                    o.iter()
+                        .map(|(k, v)| format!("{k}={}", truncate(&v.to_string(), 60)))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            format!("→ {name}({args})")
+        }
+        // Still being written (or malformed).
+        Err(_) => "→ calling a tool…".to_string(),
+    };
+    if before.is_empty() {
+        call
+    } else {
+        format!("{before}\n{call}")
+    }
+}
+
+fn draw_welcome(f: &mut Frame, app: &App, area: Rect) {
+    let logo = [
+        "░█▀▀░█░█░█▀█░▀█▀░░░█░█░▀█▀░█░░░█░░░█▀▀░█▀▄░",
+        "░█░░░█▀█░█▀█░░█░░░░█▀▄░░█░░█░░░█░░░█▀▀░█▀▄░",
+        "░▀▀▀░▀░▀░▀░▀░░▀░░░░▀░▀░▀▀▀░▀▀▀░▀▀▀░▀▀▀░▀░▀░",
+    ];
+    let mut lines: Vec<Line> = Vec::new();
+    if area.height >= 14 && area.width >= 48 {
+        for l in logo {
+            lines.push(Line::styled(l, s(th().accent)).centered());
+        }
+        lines.push(Line::raw(""));
+    }
+    lines.push(
+        Line::styled(
+            format!("{}{} — no messages yet", app.cur().marker(), app.cur().name),
+            s(WHITE),
+        )
+        .centered(),
+    );
+    lines.push(Line::raw(""));
+    let hints: [(&str, &str); 5] = [
+        (
+            "drag & drop",
+            "a .gguf file here (or paste its path) to load it",
+        ),
+        ("F4 / /ollama", "pick or pull an Ollama model"),
+        ("F2 / F3", "settings & themes / model parameters"),
+        ("Tab", "sessions & saved models sidebar"),
+        ("F1", "all keys and commands"),
+    ];
+    let hint_lines: Vec<Line> = hints
+        .iter()
+        .map(|(k, v)| {
+            Line::from(vec![
+                Span::styled(
+                    format!("{k:>13} "),
+                    Style::new().fg(th().bright).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(v.to_string(), s(DIM)),
+            ])
+        })
+        .collect();
+    let hint_w = hint_lines.iter().map(|l| l.width()).max().unwrap_or(0) as u16;
+    let h = (lines.len() + hint_lines.len()) as u16;
+    let y = area.y + area.height.saturating_sub(h) / 2;
+    let top = Rect {
+        x: area.x,
+        y,
+        width: area.width,
+        height: (lines.len() as u16).min(area.height),
+    };
+    f.render_widget(Paragraph::new(lines), top);
+    // Left-aligned block, centred as a whole, so the key column lines up.
+    let hint_w = hint_w.min(area.width);
+    let hy = top.y + top.height;
+    let hints_rect = Rect {
+        x: area.x + (area.width - hint_w) / 2,
+        y: hy,
+        width: hint_w,
+        height: (hint_lines.len() as u16).min((area.y + area.height).saturating_sub(hy)),
+    };
+    f.render_widget(
+        Paragraph::new(hint_lines).wrap(Wrap { trim: false }),
+        hints_rect,
+    );
+}
+
+// ---------------------------------------------------------------- status & input
+
+fn bracket(spans: &mut Vec<Span<'static>>, inner: Vec<Span<'static>>) {
+    spans.push(Span::styled("[", s(th().bright)));
+    spans.extend(inner);
+    spans.push(Span::styled("] ", s(th().bright)));
+}
+
+fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+    let mut sp: Vec<Span<'static>> = vec![Span::raw(" ")];
+    bracket(
+        &mut sp,
+        vec![Span::styled(fmt_hm(util::now_secs()), s(WHITE))],
+    );
+    bracket(
+        &mut sp,
+        vec![Span::styled(app.cfg.server.nick.clone(), s(WHITE))],
+    );
+    bracket(
+        &mut sp,
+        vec![
+            Span::styled(
+                format!(
+                    "{}:{}{}",
+                    app.current + 1,
+                    app.cur().marker(),
+                    app.cur().name
+                ),
+                Style::new().fg(WHITE).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {}/{}", app.current + 1, app.sessions.len()),
+                s(DIM),
+            ),
+        ],
+    );
+    if let Some(g) = &app.generation {
+        let rate = g
+            .tokens_per_sec()
+            .map(|r| format!(" {r:.1} t/s"))
+            .unwrap_or_default();
+        let who = if app.cur().is_party() || !g.remaining.is_empty() {
+            format!("{}: ", app.cfg.display_name(&g.speaker))
+        } else {
+            String::new()
+        };
+        let more = if g.remaining.is_empty() {
+            String::new()
+        } else {
+            format!(" (+{} turns)", g.remaining.len())
+        };
+        let what = if g.tokens == 0 {
+            format!(
+                "{} {who}thinking {}s{more}",
+                spinner(app),
+                g.started.elapsed().as_secs()
+            )
+        } else {
+            format!("{} {who}{} tok{rate}{more}", spinner(app), g.tokens)
+        };
+        bracket(
+            &mut sp,
+            vec![
+                Span::styled(what, s(WHITE)),
+                Span::styled(" Esc stops", s(DIM)),
+            ],
+        );
+    }
+    if let Some(w) = &app.agent_wait {
+        let what = if w.approving {
+            format!("{} waiting for your approval ({})", spinner(app), w.tool)
+        } else {
+            format!("{} running {}", spinner(app), w.tool)
+        };
+        bracket(
+            &mut sp,
+            vec![
+                Span::styled(what, s(WHITE)),
+                Span::styled(" Esc stops", s(DIM)),
+            ],
+        );
+    }
+    if let (Some(g), Some(ag)) = (&app.generation, &app.cur().agent)
+        && g.agent_step > 0
+    {
+        bracket(
+            &mut sp,
+            vec![Span::styled(
+                format!("step {}/{}", g.agent_step, ag.max_steps),
+                s(WHITE),
+            )],
+        );
+    }
+    if app.generation.is_none()
+        && let Some(p) = &app.pending
+    {
+        let waiting = p
+            .turns
+            .front()
+            .map(|m| app.cfg.display_name(m))
+            .unwrap_or_default();
+        bracket(
+            &mut sp,
+            vec![
+                Span::styled(
+                    format!("{} waiting for {waiting} to load", spinner(app)),
+                    s(WHITE),
+                ),
+                Span::styled(" Esc cancels", s(DIM)),
+            ],
+        );
+    }
+    if let Some(p) = &app.pull {
+        let pct = (p.completed * 100)
+            .checked_div(p.total)
+            .map(|v| format!(" {v}%"))
+            .unwrap_or_default();
+        bracket(
+            &mut sp,
+            vec![Span::styled(
+                format!("pull {} {}{pct}", p.model, truncate(&p.status, 24)),
+                s(WHITE),
+            )],
+        );
+    }
+    if app.scroll > 0 {
+        bracket(
+            &mut sp,
+            vec![Span::styled(
+                format!("more ↓{}", app.scroll),
+                Style::new().fg(WHITE).add_modifier(Modifier::BOLD),
+            )],
+        );
+    }
+    if let Some(msg) = app.flash_text() {
+        sp.push(Span::styled(msg.to_string(), s(WHITE)));
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(sp)).style(Style::new().bg(th().dark).fg(FG)),
+        area,
+    );
+}
+
+fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
+    app.hit.input = area;
+    let focused = app.focus == Focus::Input && app.modal.is_none();
+    let prompt = format!(
+        "[{}{}] ",
+        app.cur().marker(),
+        truncate(&app.cur().name, (area.width / 4) as usize)
+    );
+    let pw = str_width(&prompt) as u16;
+    let mut spans = vec![Span::styled(
+        prompt,
+        s(if focused { th().bright } else { DIM }),
+    )];
+    let field_w = area.width.saturating_sub(pw + 1) as usize;
+    let (text, cx) = app.input.view(field_w);
+    if app.input.is_empty() && focused {
+        spans.push(Span::styled(
+            truncate("type a message · /help · drop a .gguf file", field_w),
+            s(Color::Indexed(238)),
+        ));
+    } else {
+        spans.push(Span::styled(text, s(WHITE)));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    if focused {
+        f.set_cursor_position(Position::new(area.x + pw + cx, area.y));
+    }
+}
+
+// ---------------------------------------------------------------- modals
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width.saturating_sub(2)).max(10).min(area.width);
+    let h = h.min(area.height.saturating_sub(2)).max(3).min(area.height);
+    Rect {
+        x: area.x + (area.width - w) / 2,
+        y: area.y + (area.height - h) / 2,
+        width: w,
+        height: h,
+    }
+}
+
+fn modal_frame(f: &mut Frame, r: Rect, title: &str, footer: &str) -> Rect {
+    f.render_widget(Clear, r);
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(s(th().accent))
+        .style(Style::new().bg(BG).fg(FG))
+        .title(Line::from(Span::styled(
+            title.to_string(),
+            Style::new().fg(th().bright).add_modifier(Modifier::BOLD),
+        )));
+    if !footer.is_empty() && r.width > 10 {
+        block = block.title_bottom(
+            Line::from(Span::styled(truncate(footer, r.width as usize - 4), s(DIM))).centered(),
+        );
+    }
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    Rect {
+        x: inner.x + 1,
+        width: inner.width.saturating_sub(2),
+        ..inner
+    }
+}
+
+fn draw_modal(f: &mut Frame, app: &App, area: Rect) {
+    match app.modal.as_ref().expect("modal") {
+        Modal::Form(form, _) => draw_form(f, form, area),
+        Modal::Ollama { sel } => draw_ollama(f, app, *sel, area),
+        Modal::Prompt {
+            title,
+            hint,
+            editor,
+            ..
+        } => {
+            let r = centered(area, 64, 6);
+            let inner = modal_frame(f, r, &format!(" {title} "), "Enter ok · Esc cancel");
+            let [h, _, i] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .areas(inner);
+            f.render_widget(
+                Paragraph::new(truncate(hint, h.width as usize)).style(s(DIM)),
+                h,
+            );
+            let (text, cx) = editor.view(i.width.saturating_sub(1) as usize);
+            f.render_widget(
+                Paragraph::new(text).style(Style::new().bg(th().dark).fg(WHITE)),
+                i,
+            );
+            f.set_cursor_position(Position::new(i.x + cx, i.y));
+        }
+        Modal::Confirm { text, .. } => {
+            let r = centered(area, 60, 7);
+            let inner = modal_frame(f, r, " Confirm ", "y / Enter yes · n / Esc no");
+            f.render_widget(
+                Paragraph::new(text.as_str())
+                    .wrap(Wrap { trim: true })
+                    .style(s(WHITE)),
+                inner,
+            );
+        }
+        Modal::Help { scroll } => draw_help(f, *scroll, area),
+        Modal::Approve {
+            desc,
+            speaker,
+            tool,
+            preview,
+            scroll,
+            always_ok,
+            ..
+        } => {
+            let who = app.cfg.display_name(speaker);
+            let always = if *always_ok {
+                "a always (this chat) · "
+            } else {
+                ""
+            };
+            if preview.is_empty() {
+                let r = centered(area, 72, 11);
+                let footer = format!("y once · {always}n deny · Esc stop");
+                let inner = modal_frame(f, r, " Allow this tool call? ", &footer);
+                let mut lines = vec![
+                    Line::from(vec![Span::styled(format!("{who} wants to run:"), s(FG))]),
+                    Line::raw(""),
+                    Line::from(Span::styled(
+                        format!("  {desc}"),
+                        Style::new().fg(WHITE).add_modifier(Modifier::BOLD),
+                    )),
+                    Line::raw(""),
+                    Line::styled("  y / Enter   allow this once", s(DIM)),
+                ];
+                if *always_ok {
+                    lines.push(Line::styled(
+                        "  a           always allow this tool in this chat",
+                        s(DIM),
+                    ));
+                }
+                lines.push(Line::styled(
+                    "  n           deny (the model is told, and carries on)",
+                    s(DIM),
+                ));
+                lines.push(Line::styled(
+                    "  Esc         deny and stop the agent",
+                    s(DIM),
+                ));
+                f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+                return;
+            }
+            // A file change (diff) or a command: a big scrollable window.
+            let command = tool == "run_command";
+            let title = if command {
+                " Run this command? "
+            } else {
+                " Make this change? "
+            };
+            // Fit the window to the preview (up to the whole screen).
+            let r = centered(
+                area,
+                110,
+                (preview.lines().count() as u16).saturating_add(5 + u16::from(command) * 2),
+            );
+            let footer = format!("y allow · {always}n deny · Esc stop · ↑↓ PgUp/PgDn scroll");
+            let inner = modal_frame(f, r, title, &footer);
+            let [head, _, body] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .areas(inner);
+            let total = preview.lines().count();
+            let what = if command {
+                "run a command"
+            } else {
+                "change a file"
+            };
+            let pos = if total > body.height as usize {
+                format!(
+                    "  (lines {}-{} of {total})",
+                    scroll + 1,
+                    (scroll + body.height as usize).min(total)
+                )
+            } else {
+                String::new()
+            };
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(format!("{who} wants to {what}"), s(FG)),
+                    Span::styled(
+                        if command {
+                            String::new()
+                        } else {
+                            format!(": {desc}")
+                        },
+                        Style::new().fg(WHITE).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(pos, s(DIM)),
+                ])),
+                head,
+            );
+            let width = body.width as usize;
+            let lines: Vec<Line> = preview
+                .lines()
+                .skip(*scroll)
+                .take(body.height as usize)
+                .map(|l| {
+                    let style = if command {
+                        if l.starts_with("$ ") {
+                            Style::new().fg(WHITE).add_modifier(Modifier::BOLD)
+                        } else if l.contains("NOT sandboxed") {
+                            Style::new().fg(th().bright).add_modifier(Modifier::BOLD)
+                        } else {
+                            s(DIM)
+                        }
+                    } else if l.starts_with("+++") || l.starts_with("---") {
+                        Style::new().fg(WHITE).add_modifier(Modifier::BOLD)
+                    } else if l.starts_with("@@") {
+                        s(th().accent)
+                    } else if l.starts_with('+') {
+                        Style::new().fg(Color::Indexed(114))
+                    } else if l.starts_with('-') {
+                        Style::new().fg(Color::Indexed(174))
+                    } else {
+                        s(FG)
+                    };
+                    let l = util::sanitize(l);
+                    Line::styled(if command { l } else { truncate(&l, width) }, style)
+                })
+                .collect();
+            let p = Paragraph::new(lines);
+            let p = if command {
+                p.wrap(Wrap { trim: false })
+            } else {
+                p
+            };
+            f.render_widget(p, body);
+        }
+        Modal::Invite { items, sel } => {
+            let r = centered(area, 64, items.len() as u16 + 6);
+            let inner = modal_frame(
+                f,
+                r,
+                " Invite a model to this chat ",
+                "Enter invite · Esc cancel",
+            );
+            let [hint, _, list] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(1),
+            ])
+            .areas(inner);
+            f.render_widget(
+                Paragraph::new(truncate(
+                    "Saved models (load others first, or /invite <path | ollama:name>)",
+                    hint.width as usize,
+                ))
+                .style(s(DIM)),
+                hint,
+            );
+            let rows: Vec<ListItem> = items
+                .iter()
+                .map(|src| {
+                    let loaded = if app.backend.slot(src).is_some() {
+                        "● "
+                    } else {
+                        "  "
+                    };
+                    ListItem::new(Line::from(vec![
+                        Span::styled(loaded, s(th().bright)),
+                        Span::styled(app.cfg.display_name(src), Style::new().fg(WHITE)),
+                        Span::styled(format!("  [{}]", src.kind()), s(DIM)),
+                    ]))
+                })
+                .collect();
+            let mut state = ListState::default().with_selected(Some(*sel));
+            f.render_stateful_widget(
+                List::new(rows)
+                    .highlight_style(Style::new().bg(th().mid).add_modifier(Modifier::BOLD)),
+                list,
+                &mut state,
+            );
+        }
+    }
+}
+
+fn draw_form(f: &mut Frame, form: &Form, area: Rect) {
+    let want_h = form.subtitle.len() as u16 + form.fields.len() as u16 + 8;
+    let r = centered(area, 88, want_h);
+    let inner = modal_frame(
+        f,
+        r,
+        &form.title,
+        "↑↓ move · Enter edit/press · Esc cancel/back · Ctrl+S save",
+    );
+    let sub_h = (form.subtitle.len() as u16).min(inner.height.saturating_sub(5) / 2);
+    let [sub, _, fields_area, _, help, err, buttons] = Layout::vertical([
+        Constraint::Length(sub_h),
+        Constraint::Length(u16::from(sub_h > 0)),
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Length(1),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    let sub_lines: Vec<Line> = form
+        .subtitle
+        .iter()
+        .map(|l| Line::styled(truncate(l, sub.width as usize), s(DIM)))
+        .collect();
+    f.render_widget(Paragraph::new(sub_lines), sub);
+
+    let label_w = form
+        .fields
+        .iter()
+        .map(|fl| str_width(fl.label))
+        .max()
+        .unwrap_or(10)
+        .min(fields_area.width as usize / 2);
+    let rows = fields_area.height as usize;
+    let sel_field = form.selected.min(form.fields.len().saturating_sub(1));
+    let offset = if form.fields.len() <= rows {
+        0
+    } else {
+        (sel_field + 1).saturating_sub(rows)
+    };
+    let value_w = (fields_area.width as usize).saturating_sub(label_w + 4);
+
+    for (row, (i, field)) in form
+        .fields
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(rows)
+        .enumerate()
+    {
+        let y = fields_area.y + row as u16;
+        let selected = i == form.selected;
+        let label_style = if selected {
+            Style::new().fg(th().bright).add_modifier(Modifier::BOLD)
+        } else {
+            s(FG)
+        };
+        let mut spans = vec![
+            Span::styled(if selected { "▸ " } else { "  " }, s(th().bright)),
+            Span::styled(
+                format!("{:<label_w$}", truncate(field.label, label_w)),
+                label_style,
+            ),
+            Span::raw("  "),
+        ];
+        let row_rect = Rect {
+            x: fields_area.x,
+            y,
+            width: fields_area.width,
+            height: 1,
+        };
+        let value_x = fields_area.x + (label_w + 4) as u16;
+        match (&form.editing, selected) {
+            (Some(ed), true) => {
+                let (text, cx) = ed.view(value_w.saturating_sub(1));
+                spans.push(Span::styled(
+                    format!("{text:<value_w$}"),
+                    Style::new().bg(th().mid).fg(WHITE),
+                ));
+                f.set_cursor_position(Position::new(value_x + cx, y));
+            }
+            _ => {
+                let shown = match &field.locked {
+                    Some(_) => format!("{}  (locked)", field.shown()),
+                    None => field.shown(),
+                };
+                let vs = if selected {
+                    Style::new().bg(th().dark).fg(WHITE)
+                } else {
+                    s(Color::Indexed(250))
+                };
+                spans.push(Span::styled(truncate(&shown, value_w), vs));
+            }
+        }
+        f.render_widget(Paragraph::new(Line::from(spans)), row_rect);
+    }
+
+    if let Some(fl) = form.selected_field() {
+        f.render_widget(
+            Paragraph::new(fl.help)
+                .wrap(Wrap { trim: true })
+                .style(s(DIM)),
+            help,
+        );
+    }
+    if let Some(e) = &form.error {
+        f.render_widget(
+            Paragraph::new(truncate(e, err.width as usize)).style(s(th().bright)),
+            err,
+        );
+    }
+    let mut bspans = Vec::new();
+    for (i, b) in form.buttons.iter().enumerate() {
+        let style = if form.selected_button() == Some(i) {
+            Style::new()
+                .bg(th().accent)
+                .fg(Color::Black)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().bg(th().dark).fg(FG)
+        };
+        bspans.push(Span::styled(format!(" {b} "), style));
+        bspans.push(Span::raw("  "));
+    }
+    f.render_widget(Paragraph::new(Line::from(bspans).centered()), buttons);
+}
+
+fn draw_ollama(f: &mut Frame, app: &App, sel: usize, area: Rect) {
+    let n = app.ollama_models.len();
+    let r = centered(area, 76, n as u16 + 9);
+    let inner = modal_frame(
+        f,
+        r,
+        " Ollama models ",
+        "Enter load · p pull · r refresh · c cancel pull · Esc close",
+    );
+    let [status, _, list, pull] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(if app.pull.is_some() { 2 } else { 0 }),
+    ])
+    .areas(inner);
+    let st = app.ollama_status.clone().unwrap_or_else(|| {
+        format!(
+            "{n} model(s) at {}",
+            app.backend.ollama_label(&app.cfg.server)
+        )
+    });
+    let st_style = if st.starts_with("Ollama unavailable") {
+        s(th().bright)
+    } else {
+        s(DIM)
+    };
+    f.render_widget(
+        Paragraph::new(st).style(st_style).wrap(Wrap { trim: true }),
+        status,
+    );
+
+    let w = list.width as usize;
+    let mut items: Vec<ListItem> = app
+        .ollama_models
+        .iter()
+        .map(|m| {
+            let is_loaded = app
+                .backend
+                .slot(&ModelSource::Ollama(m.name.clone()))
+                .is_some();
+            let right = format!("{:>9}  {}", util::human_bytes(m.size), m.details);
+            let name_w = w.saturating_sub(str_width(&right) + 4);
+            let name = truncate(&m.name, name_w);
+            let pad = w.saturating_sub(2 + str_width(&name) + str_width(&right));
+            ListItem::new(Line::from(vec![
+                Span::styled(if is_loaded { "● " } else { "  " }, s(th().bright)),
+                Span::styled(name, Style::new().fg(WHITE)),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(right, s(DIM)),
+            ]))
+        })
+        .collect();
+    items.push(ListItem::new(Line::styled(
+        "  + Pull a new model…",
+        s(th().accent),
+    )));
+    let mut state = ListState::default().with_selected(Some(sel));
+    f.render_stateful_widget(
+        List::new(items).highlight_style(Style::new().bg(th().mid).add_modifier(Modifier::BOLD)),
+        list,
+        &mut state,
+    );
+
+    if let Some(p) = &app.pull {
+        let ratio = if p.total > 0 {
+            p.completed as f64 / p.total as f64
+        } else {
+            0.0
+        };
+        let bar_w = (pull.width as usize).saturating_sub(8);
+        let filled = (ratio * bar_w as f64).round() as usize;
+        let lines = vec![
+            Line::styled(
+                truncate(
+                    &format!("pulling {}: {}", p.model, p.status),
+                    pull.width as usize,
+                ),
+                s(FG),
+            ),
+            Line::from(vec![
+                Span::styled("█".repeat(filled), s(th().accent)),
+                Span::styled("░".repeat(bar_w - filled.min(bar_w)), s(th().dark)),
+                Span::styled(format!(" {:>3.0}%", ratio * 100.0), s(WHITE)),
+            ]),
+        ];
+        f.render_widget(Paragraph::new(lines), pull);
+    }
+}
+
+const AGENT_HELP: &[(&str, &str)] = &[
+    (
+        "/agent <folder>",
+        "make this an agent chat in that folder (/agent off)",
+    ),
+    (
+        "/mode read|edit|full",
+        "look only · also change files · also run commands",
+    ),
+    ("/undo [force]", "take back the agent's last file change"),
+    ("/changes", "list the agent's file changes in this chat"),
+    (
+        "/sandbox on|off",
+        "run commands sandboxed (default) or unconfined",
+    ),
+    (
+        "/sandbox tools on|off",
+        "let sandboxed commands use your home toolchains (read-only)",
+    ),
+    (
+        "/permissions ask|auto",
+        "ask before every tool, or let read-only tools run",
+    ),
+    ("/steps <1-100>", "tool steps allowed per message"),
+    (
+        "approval window",
+        "y allow · a always · n deny · ↑↓ PgUp/PgDn scroll the diff",
+    ),
+    ("Esc", "stop the agent (also kills a running command)"),
+];
+
+fn draw_help(f: &mut Frame, scroll: u16, area: Rect) {
+    let mut sections: Vec<(&str, &[(&str, &str)])> = vec![
+        (
+            "Models",
+            &[
+                (
+                    "drag & drop / paste",
+                    "a .gguf file path into the window to load it",
+                ),
+                ("F4  Ctrl+O", "Ollama model browser (load / pull)"),
+                ("F3  Ctrl+P", "parameters for the loaded model"),
+                ("F2  Ctrl+G", "settings and colour themes"),
+                ("Esc", "stop the current reply"),
+            ],
+        ),
+        (
+            "Multiplayer (several models in one chat)",
+            &[
+                (
+                    "/invite [model]",
+                    "add a model to this chat (no name: pick from saved models)",
+                ),
+                ("@Name message", "only that model replies"),
+                (
+                    "/rounds <0-10>",
+                    "extra rounds the models keep talking on their own",
+                ),
+                (
+                    "/party",
+                    "list members and where they run (/party off: back to normal)",
+                ),
+                ("/kick <name>", "remove a model from this chat"),
+                ("Esc", "stop the current reply and any queued turns"),
+            ],
+        ),
+        (
+            "GPU",
+            &[
+                (
+                    "F2 → GPU",
+                    "Automatic, CPU only, or one specific GPU (locked while a model is loaded)",
+                ),
+                ("/gpu [auto|cpu|N]", "show or change the GPU setting"),
+            ],
+        ),
+        (
+            "Copy & paste",
+            &[
+                (
+                    "drag with the mouse",
+                    "highlight chat text; it is copied on release",
+                ),
+                ("double-click", "copy a whole message"),
+                (
+                    "Ctrl+C",
+                    "copy the highlight (quits when nothing is highlighted)",
+                ),
+                ("Ctrl+Y  /copy", "copy the last reply (/copy N, /copy all)"),
+                ("Esc", "clear the highlight"),
+                ("paste", "your terminal's paste key pastes into the input"),
+            ],
+        ),
+        (
+            "Navigation",
+            &[
+                ("Tab", "toggle focus between input and sidebar"),
+                ("Alt+↑/↓  Ctrl+X", "previous / next session"),
+                ("Alt+1…9", "jump to session N"),
+                ("Ctrl+N", "new session"),
+                ("Ctrl+B", "show / hide sidebar"),
+                (
+                    "PgUp/PgDn  Shift+↑/↓",
+                    "scroll chat (Ctrl+Home/End: top/bottom)",
+                ),
+                ("↑/↓", "input history"),
+                ("Alt+Enter", "insert a newline"),
+                ("Ctrl+C  Ctrl+Q", "quit"),
+            ],
+        ),
+        (
+            "Sidebar (focused)",
+            &[
+                ("↑↓ / j k", "move"),
+                ("Enter", "open session / load saved model"),
+                ("e", "edit saved model parameters"),
+                ("r  n  d", "rename / new / delete (or forget model)"),
+            ],
+        ),
+        (
+            "Commands",
+            &[
+                ("/load <path>", "load a GGUF file"),
+                ("/ollama [name]", "browse Ollama models, or load one"),
+                ("/pull <name>", "pull an Ollama model (/pull cancel)"),
+                ("/unload  /reload", "unload / reload the model"),
+                ("/params  /settings", "open the dialogs"),
+                ("/system <text>", "set the system prompt for this model"),
+                (
+                    "/name <nickname>",
+                    "nickname the loaded model (empty clears)",
+                ),
+                ("/retry", "regenerate the last reply"),
+                ("/new [name]  /rename <name>", "create / rename session"),
+                ("/delete  /clear", "delete / clear the session"),
+                ("/export", "write an IRC-style .log file"),
+                ("/nick <name>", "change your nick"),
+                ("/theme [name]", "list or switch colour themes"),
+                ("/quit", "exit (the model is unloaded)"),
+            ],
+        ),
+    ];
+    if cfg!(feature = "agent") {
+        sections.insert(2, ("Agent chats", AGENT_HELP));
+    }
+    let mut lines = Vec::new();
+    for (title, rows) in sections {
+        lines.push(Line::styled(
+            title,
+            Style::new().fg(th().bright).add_modifier(Modifier::BOLD),
+        ));
+        for (k, v) in rows.iter() {
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {k:<28}"), s(WHITE)),
+                Span::styled(v.to_string(), s(DIM)),
+            ]));
+        }
+        lines.push(Line::raw(""));
+    }
+    let r = centered(area, 84, lines.len() as u16 + 2);
+    let inner = modal_frame(f, r, " Help ", "↑↓ scroll · any other key closes");
+    let max = (lines.len() as u16).saturating_sub(inner.height);
+    f.render_widget(Paragraph::new(lines).scroll((scroll.min(max), 0)), inner);
+}

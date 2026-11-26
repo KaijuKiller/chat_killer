@@ -1,0 +1,55 @@
+# Builds chat_killer from source (the release's source tarball): makepkg -si
+
+pkgname=chat_killer
+pkgver=0.6.2
+pkgrel=1
+pkgdesc='IRC-style terminal chat client for local LLMs with a built-in llama.cpp engine'
+arch=('x86_64' 'aarch64')
+url='https://github.com/KaijuKiller/chat_killer'
+license=('MIT' 'BSD-2-Clause' 'Zlib' 'Unicode-3.0' 'Unlicense')
+# llama.cpp is compiled in and linked statically, so this package never
+# conflicts with the llama.cpp or ollama packages.
+depends=('gcc-libs' 'glibc')
+makedepends=('cargo' 'cmake' 'clang')
+optdepends=(
+  'ollama: use Ollama models (also ollama-cuda / ollama-rocm)'
+  'wl-clipboard: copy to the system clipboard on Wayland'
+  'xclip: copy to the system clipboard on X11'
+  'xsel: alternative clipboard tool for X11'
+)
+# makepkg's LTO flags would leak into the bundled llama.cpp C++ build.
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
+sha256sums=('e25cbcd6e1231d451c7f5ab83b221c73b328ad0e8ced63fc914e5b07242834c3')
+
+# GPU build (optional): CHAT_KILLER_FEATURES=vulkan makepkg -si
+#   vulkan needs: vulkan-headers shaderc (and vulkan-icd-loader at runtime)
+#   cuda needs:   cuda        rocm needs: rocm-hip-sdk
+_features="${CHAT_KILLER_FEATURES:-}"
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --features "$_features"
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release --features "$_features"
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 "target/release/$pkgname" -t "$pkgdir/usr/bin/"
+  install -Dm644 README.md MANUAL.txt -t "$pkgdir/usr/share/doc/$pkgname/"
+  install -Dm644 LICENSE THIRD-PARTY-NOTICES.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+}

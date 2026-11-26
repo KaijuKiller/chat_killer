@@ -1,0 +1,37 @@
+# Prebuilt chat_killer-agent: chat_killer plus agent chats, whose models can
+# use tools on a workspace folder you choose: read and edit files, and run
+# commands in a sandbox, each change approved by you. Installs next to
+# chat_killer without conflicts (separate program, folder and docs); both
+# share your settings, models and chats.
+
+pkgname=chat_killer-agent
+pkgver=0.6.2
+pkgrel=1
+pkgdesc='chat_killer with agent chats: local models that read and edit files and run sandboxed commands in a workspace (prebuilt; all CPUs + Vulkan)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/KaijuKiller/chat_killer'
+license=('MIT' 'BSD-2-Clause' 'Zlib' 'Unicode-3.0' 'Unlicense')
+depends=('gcc-libs' 'glibc')
+optdepends=(
+  'bubblewrap: sandbox for commands the agent runs (full mode)'
+  'chat_killer: the normal build, without tools (can be installed alongside)'
+  'vulkan-icd-loader: GPU acceleration (with your GPU vendor'"'"'s Vulkan driver, e.g. vulkan-radeon, nvidia-utils, vulkan-intel)'
+  'ollama: use Ollama models'
+  'wl-clipboard: copy to the system clipboard on Wayland'
+  'xclip: copy to the system clipboard on X11'
+)
+options=('!strip' '!debug')
+source_x86_64=("chat_killer-agent-$pkgver-x86_64-files.tar.gz::$url/releases/download/v$pkgver/chat_killer-agent-$pkgver-x86_64-files.tar.gz")
+source_aarch64=("chat_killer-agent-$pkgver-aarch64-files.tar.gz::$url/releases/download/v$pkgver/chat_killer-agent-$pkgver-aarch64-files.tar.gz")
+sha256sums_x86_64=('5a3723615f645d9ec40157cfb90414cf6bc3c866b343bc7cfc0e04106a37ffa5')
+sha256sums_aarch64=('1699669ff3a030878f241aab9be9c208cb4cb7b974a1819e66908e8082c574a2')
+
+package() {
+  cd "chat_killer-agent-$pkgver-$CARCH"
+  install -Dm755 chat_killer-agent -t "$pkgdir/usr/lib/chat_killer-agent/"
+  install -Dm755 lib/* -t "$pkgdir/usr/lib/chat_killer-agent/lib/"
+  install -d "$pkgdir/usr/bin"
+  ln -s /usr/lib/chat_killer-agent/chat_killer-agent "$pkgdir/usr/bin/chat_killer-agent"
+  install -Dm644 README.md MANUAL.txt -t "$pkgdir/usr/share/doc/$pkgname/"
+  install -Dm644 LICENSE THIRD-PARTY-NOTICES.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+}

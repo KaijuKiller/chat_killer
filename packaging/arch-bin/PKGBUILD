@@ -1,0 +1,34 @@
+# Prebuilt chat_killer: no compiling. Uses the release files made by
+# packaging/build-release.sh (chat_killer-<ver>-<arch>-files.tar.gz).
+
+pkgname=chat_killer
+pkgver=0.6.2
+pkgrel=1
+pkgdesc='IRC-style terminal chat client for local LLMs with a built-in llama.cpp engine (prebuilt; all CPUs + Vulkan)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/KaijuKiller/chat_killer'
+license=('MIT' 'BSD-2-Clause' 'Zlib' 'Unicode-3.0' 'Unlicense')
+# llama.cpp lives in /usr/lib/chat_killer and is used by chat_killer only,
+# so this never conflicts with the llama.cpp, ollama or vulkan packages.
+depends=('gcc-libs' 'glibc')
+optdepends=(
+  'vulkan-icd-loader: GPU acceleration (with your GPU vendor'"'"'s Vulkan driver, e.g. vulkan-radeon, nvidia-utils, vulkan-intel)'
+  'ollama: use Ollama models'
+  'wl-clipboard: copy to the system clipboard on Wayland'
+  'xclip: copy to the system clipboard on X11'
+)
+options=('!strip' '!debug')
+source_x86_64=("chat_killer-$pkgver-x86_64-files.tar.gz::$url/releases/download/v$pkgver/chat_killer-$pkgver-x86_64-files.tar.gz")
+source_aarch64=("chat_killer-$pkgver-aarch64-files.tar.gz::$url/releases/download/v$pkgver/chat_killer-$pkgver-aarch64-files.tar.gz")
+sha256sums_x86_64=('340ef14bb67f1739eb2ce8be4463acf031f514482a6ec64c8c384564c94f1c19')
+sha256sums_aarch64=('9830bdaf0afb4b2f261c7e104bd65ca0ce24971d988ad638e29113fd32fca8cd')
+
+package() {
+  cd "chat_killer-$pkgver-$CARCH"
+  install -Dm755 chat_killer -t "$pkgdir/usr/lib/chat_killer/"
+  install -Dm755 lib/* -t "$pkgdir/usr/lib/chat_killer/lib/"
+  install -d "$pkgdir/usr/bin"
+  ln -s /usr/lib/chat_killer/chat_killer "$pkgdir/usr/bin/chat_killer"
+  install -Dm644 README.md MANUAL.txt -t "$pkgdir/usr/share/doc/$pkgname/"
+  install -Dm644 LICENSE THIRD-PARTY-NOTICES.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
+}

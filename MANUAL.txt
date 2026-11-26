@@ -1,0 +1,2215 @@
+================================================================================
+
+                              C H A T _ K I L L E R
+
+                     An IRC-style terminal chat client for
+                        local large language models
+
+                              User Manual  -  v0.6.2
+
+================================================================================
+
+
+CONTENTS
+--------
+
+   1.  Introduction
+   2.  Requirements
+   3.  Installing (Prebuilt) and Building
+   4.  Starting the Program
+   5.  The Screen Layout
+   6.  Loading Models
+         6.1  GGUF files (drag and drop, paste, type, command line)
+         6.2  Ollama models
+         6.3  The "one model at a time" rule
+         6.4  The model parameter menu
+         6.5  Choosing the GPU, and models bigger than your GPU
+   7.  Model Nicknames
+   8.  Chatting
+   9.  Sessions, Chat Logs and Multiplayer Chats
+  10.  The Sidebar
+  11.  The Settings Menu and Colour Themes
+  12.  Model Parameters Reference
+  13.  Keyboard Reference
+  14.  Command Reference
+  15.  Mouse Support, Highlighting and Copy & Paste
+  16.  Dialogs: How to Use Them
+  17.  Files and Data Storage
+  18.  How It Works Under the Hood
+  19.  Troubleshooting
+  20.  Known Limitations
+  21.  Quick Reference Card
+  22.  Agent Chats (chat_killer-agent)
+
+
+================================================================================
+ 1. INTRODUCTION
+================================================================================
+
+chat_killer is a terminal program for chatting with large language models
+that run on your own computer. Its look and feel are modelled on classic
+IRC clients such as irssi: a topic bar at the top, a channel list on the
+left, timestamped "<nick> message" lines, a status bar, and a one-line input
+prompt at the bottom. The default colour theme, "crimson", is red on black;
+five other themes are built in.
+
+chat_killer is ONE SELF-CONTAINED PROGRAM. The llama.cpp inference engine
+is compiled into it, so there is no separate model server to install,
+start or stop:
+
+  * The engine starts when you open chat_killer and shuts down when you
+    close it.
+  * It runs inside chat_killer itself and opens no network ports.
+  * It is linked into the program, not loaded from your system. It can't
+    conflict with any llama.cpp, llama-server or Ollama you already have
+    installed, and they can't affect it.
+
+It works with two kinds of model:
+
+  * GGUF files - the model format used by llama.cpp. They run on the
+    built-in engine. Load one by dragging it onto the terminal window.
+
+  * Ollama models (optional) - chat_killer can list, download ("pull")
+    and chat with models through Ollama. If you already run an Ollama
+    server, chat_killer uses it and never stops it. If you have Ollama
+    installed but not running, chat_killer can start a private copy of
+    it, and stops that copy when it closes (section 6.2).
+
+Main features:
+
+  * Drag-and-drop or copy-and-paste loading of .gguf files.
+  * Pull and chat with Ollama models.
+  * Exactly one model loaded at any moment. Loading a new one always
+    unloads the old one first.
+  * A parameter menu opens every time you load a model. Your choices are
+    saved per model and filled in again the next time.
+  * Model nicknames, which are remembered in every session, and the model
+    is told its own name.
+  * Multiple chat sessions ("channels"), each saved automatically to disk.
+  * A sidebar for moving between sessions and reloading saved models.
+  * A settings menu with six colour themes (live preview).
+  * Highlighting and copying text with the mouse.
+  * A separate program, chat_killer-agent, whose "agent chats" let the
+    model read files in a folder you choose (section 22).
+  * The layout reflows automatically whenever you resize the window.
+  * Streaming replies with a live tokens-per-second readout.
+
+
+================================================================================
+ 2. REQUIREMENTS
+================================================================================
+
+To RUN the prebuilt chat_killer:
+
+  * Linux on a 64-bit Intel/AMD (x86_64) or 64-bit ARM (aarch64)
+    processor, with glibc 2.39 or newer. That includes Arch Linux,
+    Manjaro, Arch Linux ARM, Ubuntu 24.04+, Fedora 40+, Debian 13+, and
+    Raspberry Pi OS based on Debian 13.
+  * Nothing else for GGUF models: the engine, every CPU variant and the
+    GPU engine are all inside the download. A model file is all you
+    need; GGUF models are widely available, for example on
+    https://huggingface.co (search for "GGUF").
+  * Optional, for GPU acceleration: a Vulkan driver (section 3).
+  * Optional: Ollama (https://ollama.com), if you also want to use
+    Ollama models.
+  * Optional: a clipboard tool, so copying works in every terminal
+    (wl-clipboard or xclip on Linux; see section 15).
+
+To BUILD chat_killer yourself (not needed for the prebuilt version):
+
+  * Rust 1.85 or newer (the project uses the 2024 edition).
+    Install from https://rustup.rs if you don't have it.
+  * CMake, a C and C++ compiler (gcc or clang), and Clang/libclang.
+    These compile the built-in llama.cpp engine.
+      Arch:            sudo pacman -S --needed base-devel cmake clang rust
+      Debian/Ubuntu:   sudo apt install build-essential cmake clang
+      Fedora:          sudo dnf install gcc-c++ cmake clang
+      macOS:           xcode-select --install && brew install cmake
+
+A TERMINAL that supports:
+
+  * 256 colours (practically every modern terminal does).
+  * Bracketed paste, which is how drag and drop works. Supported by
+    kitty, WezTerm, iTerm2, GNOME Terminal, Konsole, Alacritty, Windows
+    Terminal, and most others.
+
+HARDWARE
+
+  Any 64-bit Intel/AMD processor, from the very first ones (2003) to the
+  newest, and any 64-bit ARM processor (Raspberry Pi 3 and later). Newer
+  processors are faster: chat_killer automatically uses the best
+  instructions your processor has (section 3). A GPU with a Vulkan driver
+  is used automatically.
+
+  Small and medium models (1B-8B parameters, 4-bit "Q4_K_M" files) run
+  well on a modern CPU. A rough guide to memory: you need about the model
+  file's size, plus some extra for the context.
+
+
+================================================================================
+ 3. INSTALLING (PREBUILT) AND BUILDING
+================================================================================
+
+WHICH DOWNLOAD?
+
+  Prebuilt releases are on the project's Releases page:
+  https://github.com/KaijuKiller/chat_killer/releases
+  They come for two processor types. Check yours with "uname -m":
+
+    x86_64    any 64-bit Intel or AMD PC        -> ...-x86_64
+    aarch64   64-bit ARM (Raspberry Pi 3/4/5,   -> ...-aarch64
+              ARM laptops, Asahi Linux)
+
+  Each comes in two forms with exactly the same contents. Use whichever
+  you like:
+
+    chat_killer-0.6.2-x86_64                  the single-file version
+    chat_killer-0.6.2-1-x86_64.pkg.tar.zst    the Arch Linux package
+
+WHAT'S INSIDE
+
+  Every download contains every CPU variant llama.cpp supports for that
+  processor type, plus a Vulkan GPU engine:
+
+    x86_64 (14 CPU variants):  x64 (any 64-bit CPU), sse42, sandybridge,
+      ivybridge, piledriver, haswell, skylakex, cannonlake, cascadelake,
+      icelake, cooperlake, zen4, alderlake, sapphirerapids
+    aarch64 (8 CPU variants):  armv8.0 up to armv9.2, including the
+      DOTPROD, FP16, SVE, SVE2, I8MM and SME extensions where present
+
+  Each time chat_killer starts, llama.cpp tests your processor and loads
+  the fastest variant it can run. If a Vulkan driver and a supported GPU
+  are present, models also run on the GPU. Nothing is ever downloaded:
+  it all works offline.
+
+OPTION A: THE SINGLE FILE
+
+    chmod +x chat_killer-0.6.2-x86_64
+    ./chat_killer-0.6.2-x86_64
+
+  That's all. To run it as "chat_killer" from anywhere, copy it into a
+  folder on your PATH:
+
+    install -m755 chat_killer-0.6.2-x86_64 ~/.local/bin/chat_killer
+
+  How it works: the file is a small launcher with the real program and
+  its libraries packed inside. On the first run of each version it
+  unpacks them (about 60 MB) into
+
+    ~/.cache/chat_killer/<version>-<id>/
+
+  which takes about a second and prints one line saying so. Later runs
+  start instantly. When you run a new version, older unpacked versions
+  are removed automatically. If you delete the folder, it is simply
+  unpacked again from the file. If the file is damaged (e.g. an
+  incomplete download), it says so instead of running.
+
+  To unpack somewhere else, for example if your home folder is mounted
+  "noexec", set CHAT_KILLER_CACHE_DIR to another folder.
+
+OPTION B: THE ARCH LINUX PACKAGE
+
+    sudo pacman -U chat_killer-0.6.2-1-x86_64.pkg.tar.zst
+
+  This installs (and pacman tracks):
+
+    /usr/bin/chat_killer              a link to the program
+    /usr/lib/chat_killer/             the program and its private
+                                      llama.cpp libraries
+    /usr/share/doc/chat_killer/       this manual and the README
+    /usr/share/licenses/chat_killer/  the license
+
+  Nothing is unpacked at runtime. Remove it with:
+
+    sudo pacman -R chat_killer
+
+  pacman lists the optional extras after installing (Vulkan loader,
+  Ollama, clipboard tools).
+
+GPU ACCELERATION (VULKAN)
+
+  Install your GPU's Vulkan driver and the Vulkan loader. On Arch:
+
+    AMD:     sudo pacman -S vulkan-icd-loader vulkan-radeon
+    Intel:   sudo pacman -S vulkan-icd-loader vulkan-intel
+    NVIDIA:  sudo pacman -S vulkan-icd-loader nvidia-utils
+
+  On a Raspberry Pi 4/5, the "mesa-vulkan-drivers" package provides
+  Vulkan for its GPU, but the Pi's CPU is usually as fast for LLMs.
+
+  When a model loads, the notice says where it runs, e.g.
+  "is ready on GPU: AMD Radeon RX 7600 (Vulkan)" or "is ready on CPU".
+  Set "GPU layers" to 0 in the parameter menu to force the CPU for a
+  model.
+
+NO CONFLICTS WITH OTHER SOFTWARE
+
+  * chat_killer's copy of llama.cpp is private. It lives in chat_killer's
+    own folder and is only ever loaded from there. This holds even if
+    LD_LIBRARY_PATH points at another llama.cpp/ggml build. Other
+    programs never see it.
+  * It doesn't replace, need or touch the llama.cpp, ollama or Vulkan
+    packages, and they can be installed alongside it.
+  * The pacman package owns only the files listed above.
+
+CHECKING IT WORKS
+
+    chat_killer --selftest /path/to/model.gguf
+
+  This loads the model without opening the interface, generates a short
+  reply and reports the result. llama.cpp's own diagnostics are printed
+  too, including which CPU variant was loaded (look for "load_backend:
+  loaded CPU backend from ...libggml-cpu-<variant>.so") and which GPU, if
+  any, was found.
+
+BUILDING FROM SOURCE (OPTIONAL)
+
+  Unpack the source archive and build in release mode:
+
+    unzip chat_killer.zip
+    cd chat_killer
+    cargo build --release
+
+  The first build compiles llama.cpp and takes a few minutes. The result,
+  ./target/release/chat_killer, is a single program with llama.cpp
+  linked in. It is built for the build machine's processor type, without
+  the runtime CPU selection of the prebuilt version. For a GPU in a
+  source build, add one of:
+
+    --features vulkan    most GPUs (needs Vulkan headers + glslc)
+    --features cuda      NVIDIA (needs the CUDA toolkit)
+    --features rocm      AMD (needs ROCm/HIP)
+    --features metal     Apple Silicon Macs
+
+  To build the Arch package from source instead of using the prebuilt
+  one, run "makepkg -si" in the packaging/arch folder of the source
+  (it downloads the release's source tarball).
+
+  To make the prebuilt release files yourself, run:
+
+    packaging/build-release.sh x86_64     (or aarch64)
+
+  The script lists the tools it needs at the top. The prebuilt package
+  recipes are packaging/arch-bin/PKGBUILD and
+  packaging/arch-bin-agent/PKGBUILD.
+
+
+================================================================================
+ 4. STARTING THE PROGRAM
+================================================================================
+
+    chat_killer                     Start normally.
+    chat_killer path/to/model.gguf  Start and open the load menu for that
+                                    file straight away.
+    chat_killer --help   (or -h)    Print usage and exit.
+    chat_killer --version (or -V)   Print the version, and the llama.cpp
+                                    revision built in, and exit.
+    chat_killer --selftest <file>   Test the engine with a model, without
+                                    the interface (section 3).
+
+If you give a path that isn't an existing .gguf file, chat_killer prints
+an error and exits without starting the interface.
+
+On first start, chat_killer creates its data folder (see section 17) and a
+session called "#main".
+
+To quit, press Ctrl+Q, or type /quit. Ctrl+C also quits when no text is
+highlighted. On exit:
+
+  * the loaded model is freed and the built-in engine shuts down,
+  * a private Ollama server that chat_killer started (if any) is stopped,
+  * a model loaded in YOUR Ollama server is unloaded from it (the server
+    itself keeps running), and
+  * everything is saved.
+
+
+================================================================================
+ 5. THE SCREEN LAYOUT
+================================================================================
+
+ +-----------------------------------------------------------------+
+ | chat_killer #main | * Rosie (Qwen3-8B) [gguf] ctx 8192   F1 help |  topic
+ +--------------+--------------------------------------------------+
+ | SESSIONS     | 08:07 -!- Rosie [gguf] is ready (3.1s)           |
+ | 1 #main    4 | 08:07 < john> hello there                        |
+ | 2 #notes   0 | 08:07 <Rosie> Hi, I'm Rosie! How can I help?     |  chat
+ |              |                                                  |
+ | MODELS       |                                                  |
+ | * Rosie g    |                                                  |
+ |   llama3.2 o |                                                  |
+ +--------------+--------------------------------------------------+
+ | [08:07] [john] [1:#main 1/2] [41 tok 23.4 t/s Esc stops]        |  status
+ | [#main] _                                                       |  input
+ +-----------------------------------------------------------------+
+
+TOPIC BAR (top line)
+  * The program name.
+  * The current session name, e.g. "#main".
+  * Model status, which is one of:
+      - "no model loaded - drop a .gguf here or press F4 for Ollama"
+      - a spinner with "loading <name> [gguf|ollama] <seconds>s"
+      - a dot followed by the model's name. If it has a nickname, the real
+        name follows in brackets. Then the backend, context size,
+        temperature and top-p.
+  * "F1 help" on the right, when there is room.
+
+SIDEBAR (left)
+  Two lists: SESSIONS (your chats) and MODELS (models you have loaded
+  before). See section 10.
+
+CHAT AREA (middle)
+  Messages appear newest at the bottom, like an IRC client:
+
+    08:07 < john> hello           your messages (white nick)
+    08:07 <Rosie> hi there        the model's replies (red nick)
+    08:07 -!- something happened  client notices (grey text)
+    08:07 -!- error text          errors (bright red text)
+
+  Nicks are right-aligned in a fixed-width column so messages line up.
+  Long lines wrap with a "hanging indent", so wrapped text lines up under
+  the first word of the message. Code blocks between ``` fences are shown
+  in a different colour. A scrollbar appears on the right edge when there
+  is more text than fits.
+
+  A brand-new, empty session shows a CHAT KILLER banner and a few hints
+  instead.
+
+STATUS BAR (second line from the bottom), items in [brackets]:
+  * The current time.
+  * Your nick.
+  * The current session: "<number>:#name <number>/<total>".
+  * While a reply is being written: a spinner, then either
+    "thinking <s>s" (before the first word arrives) or
+    "<n> tok <rate> t/s", plus the reminder "Esc stops".
+  * While an Ollama pull runs: "pull <model> <status> <percent>%".
+  * When you have scrolled up: "more <n>", the number of lines below the
+    view.
+  * Short messages that disappear after 5 seconds, such as reply
+    statistics ("33 tokens in 1.7s, 19.3 tok/s") or hints.
+
+INPUT LINE (bottom)
+  "[#session] " followed by what you are typing. When the input is empty,
+  a faint hint is shown. Long input scrolls sideways to keep the cursor
+  visible. Newlines in the input are shown as a return-arrow symbol.
+
+AUTOMATIC SCALING
+  The whole screen is laid out again from the current window size every
+  time it is drawn, so resizing just works:
+  * The sidebar takes about 22% of the width (between 18 and 34 columns,
+    never more than half the window).
+  * The sidebar hides itself when the window is narrower than 64
+    columns. It still appears whenever you give it focus with Tab.
+    Ctrl+B hides or shows it by hand.
+  * Below 56 columns of chat width, nicks are no longer padded, to save
+    space.
+  * If a message's prefix leaves fewer than 16 columns for text, the
+    prefix goes on its own line and the text is indented by 2.
+  * The banner only shows when the chat area is at least 48x14.
+  * Dialogs shrink to fit small windows, and their lists scroll.
+  * Below 24x5 the program just shows "window too small" until you
+    enlarge it.
+
+
+================================================================================
+ 6. LOADING MODELS
+================================================================================
+
+6.1  GGUF FILES
+---------------
+
+There are four ways to load a .gguf file. All of them open the model
+parameter menu (6.4) before anything is loaded.
+
+  (a) DRAG AND DROP
+      Drag the .gguf file from your file manager onto the chat_killer
+      window. Your terminal "pastes" the file's path, and chat_killer
+      recognises it as a model.
+
+  (b) COPY AND PASTE
+      Copy the file (or its path) and paste it into the window, usually
+      with Ctrl+Shift+V or Cmd+V.
+
+  (c) TYPE THE PATH
+      Type or paste the path into the input line and press Enter.
+      Example:  /home/me/models/qwen3-8b-q4_k_m.gguf
+      An absolute path that starts with "/" is treated as a file, not a
+      command.
+
+  (d) COMMAND
+      /load ~/models/qwen3-8b-q4_k_m.gguf
+      or start the program with the path as an argument.
+
+Path formats that are understood:
+
+  * Plain paths:                 /models/llama.gguf
+  * Single or double quotes:     '/my models/llama.gguf'
+  * Backslash-escaped spaces:    /my\ models/llama.gguf     (Unix)
+  * file:// links:               file:///my%20models/llama.gguf
+  * Home-directory shortcut:     ~/models/llama.gguf
+  * Unquoted paths with spaces:  /my models/llama.gguf      (as a fallback)
+  * Windows paths:               "C:\Models\llama.gguf"
+
+The file extension must be .gguf (upper or lower case) and the file must
+exist.
+
+Pasted text is only treated as a model if ALL of it is made of existing
+.gguf paths. Anything else is put into the input line as normal text, so
+you can still paste ordinary text.
+
+If you drop several .gguf files at once, chat_killer tells you that only
+one model can be loaded and uses the first file.
+
+If you type something that looks like a .gguf path but the file doesn't
+exist, you get "file not found: <path>".
+
+Split models (files named like model-00001-of-00003.gguf): load the
+first part. The engine finds the other parts by itself.
+
+Before loading, chat_killer checks that the file really is a GGUF model
+(it must start with the bytes "GGUF"); other files are refused with
+"... is not a GGUF model file".
+
+While a GGUF model loads, the topic bar shows a spinner and a seconds
+counter. When the engine has the model ready, a notice appears:
+
+    -!- tiny [gguf] is ready (1.2s) - ctx 4096, temp 0.8, top-p 0.95.
+
+
+6.2  OLLAMA MODELS
+------------------
+
+Ollama is optional. chat_killer only contacts Ollama when you use it
+(opening the browser, loading, pulling).
+
+WHICH OLLAMA SERVER IS USED
+
+  1. If an Ollama server is already running at the Ollama URL (default
+     http://127.0.0.1:11434, for example the ollama system service),
+     chat_killer uses it. It never starts, stops or reconfigures it. On
+     exit it only asks it to unload the model chat_killer loaded.
+  2. Otherwise, if "Auto-start Ollama" is on (the default) and the
+     ollama program is installed, chat_killer starts a PRIVATE server:
+       - it runs "ollama serve" on a free local port picked at random,
+         never on Ollama's normal port 11434, so it can't block or
+         clash with an Ollama you start later;
+       - it uses your normal Ollama model folder, so models you pulled
+         before are available;
+       - its output goes to ollama.log in the data folder;
+       - it is stopped when chat_killer closes.
+     The browser then shows "(private server started by chat_killer)".
+  3. If neither is possible, you get an error explaining why.
+
+THE MODEL BROWSER
+
+Press F4 (or Ctrl+O, or type /ollama) to open the Ollama model browser.
+
+  * The top line shows how many models were found and the server
+    address, or an error if Ollama can't be reached.
+  * Each model is listed with its size, parameter count and quantisation,
+    e.g.  llama3.2:3b   1.9 GB  3.2B Q4_K_M
+  * The model that is currently loaded has a dot next to it.
+  * The last entry is "+ Pull a new model...".
+
+Keys in the browser:
+
+    Up/Down, j/k   move the selection
+    Enter          load the selected model (opens the parameter menu),
+                   or start a pull if "+ Pull a new model..." is selected
+    p              pull a new model (asks for its name)
+    r              refresh the list
+    c              cancel the pull in progress
+    Esc, F4        close
+
+You can also load a model by name without the browser:
+
+    /ollama qwen3:8b
+
+PULLING (DOWNLOADING) MODELS
+
+    /pull llama3.2:3b         start downloading a model
+    /pull                     ask for a name in a dialog
+    /pull cancel              stop the download in progress
+
+Model names are the ones from the Ollama library, e.g. "llama3.2",
+"llama3.2:3b", "qwen3:8b". Names can't contain spaces.
+
+Progress shows in the status bar, and in the browser as a bar with a
+percentage. Only one pull can run at a time. When it finishes you get a
+notice ("pulled X - press F4 or /ollama X to load it") and the list
+refreshes. A failed pull gives an error notice with Ollama's message.
+
+Loading an Ollama model asks Ollama to load it into memory straight away
+(with your context size and other settings), so the first reply comes
+quickly and loading problems show up immediately.
+
+
+6.3  THE "ONE MODEL AT A TIME" RULE
+-----------------------------------
+
+chat_killer never has more than one model loaded. Whenever you load a
+model:
+
+  1. Any reply being written is stopped.
+  2. The previous model is unloaded:
+       - GGUF:   the built-in engine frees it from memory.
+       - Ollama: Ollama is told to evict the model from memory
+                 (keep_alive = 0).
+  3. Only then does the new model start loading.
+
+You'll see "-!- unloading <old model>" followed by "-!- loading <new
+model>...".
+
+This applies to every route: drag and drop, the Ollama browser, the
+sidebar, /reload, and parameter changes that need a reload.
+
+The one exception is a MULTIPLAYER chat (section 9), where several models
+take part in one conversation. Its members stay loaded together, but only
+while you use that chat: sending a message in a normal chat (after loading
+a model for it) frees the multiplayer models again.
+
+Other ways a model gets unloaded:
+
+    /unload          unload it now
+    quitting         the model is always unloaded on exit
+
+
+6.4  THE MODEL PARAMETER MENU
+-----------------------------
+
+Every time you load a model, a "Load model: <name>" dialog opens first.
+Its top lines show:
+
+  * The kind and size of the model, and its path or name, e.g.
+      GGUF (4.7 GB)  /home/me/models/qwen3-8b.gguf
+  * Either "Using your saved parameters for this model." or
+    "New model - defaults shown. Parameters are saved for future loads."
+  * If another model is loaded: "Loading will unload <name>."
+    If this same model is already loaded: "it will be reloaded."
+
+Then comes the list of parameters (section 12 describes each one), and
+three buttons:
+
+    [ Load ]       save these values for this model, then load it
+    [ Defaults ]   reset every field to the built-in defaults
+                   (nothing is saved until you press Load)
+    [ Cancel ]     close without loading or saving
+
+The Load button is selected when the dialog opens, so if you're happy
+with the saved values just press Enter. Ctrl+S also loads from anywhere
+in the dialog.
+
+Saved parameters are stored per model:
+  * a GGUF model by its full file path, and
+  * an Ollama model by its name.
+The next time you load the same model, its saved values are filled in.
+
+CHANGING PARAMETERS LATER
+
+Press F3 (or Ctrl+P, or /params) while a model is loaded to open the
+"Parameters: <name>" dialog. Its buttons are Apply, Defaults and Cancel.
+
+  * Sampling settings (temperature, top-p and so on), the system prompt
+    and the nickname take effect from the next reply.
+  * Fields whose help text says [reload] (context size, GPU layers, CPU
+    threads) only take effect when the model is loaded. If you change one
+    of them, chat_killer reloads the model for you automatically.
+
+You can also edit the saved parameters of a model that is NOT loaded:
+select it in the sidebar's MODELS list and press "e". The changes are
+used the next time it loads.
+
+
+6.5  CHOOSING THE GPU, AND MODELS BIGGER THAN YOUR GPU
+------------------------------------------------------
+
+MODELS BIGGER THAN YOUR GPU'S MEMORY
+
+With "GPU layers" on -1 (automatic, the default), chat_killer asks
+llama.cpp to measure the free memory on your GPU(s) and put as many of the
+model's layers there as fit, leaving about 1 GB spare. The rest of the
+model runs on the CPU from normal RAM. The load notice tells you how it
+was split, e.g.
+
+    -!- Qwen3.8-27B [gguf] is ready on GPU: NVIDIA GeForce RTX 2080 Ti
+        (Vulkan), 38/65 layers on GPU, the rest on CPU (41.2s)
+
+The more layers on the GPU, the faster the replies. If a GPU can't take
+even part of the model, or its memory runs out anyway (for example
+because another program is using it), the model is loaded on the CPU
+instead and the notice says so. To stop a model using the GPU, set its
+GPU layers to 0; to force an exact number of layers, enter that number.
+
+CHOOSING WHICH GPU (Settings, F2 -> "GPU")
+
+  Automatic      Use every GPU, splitting big models across them, each
+                 fitted to its free memory. (Default.)
+  CPU only       Don't use any GPU for GGUF models.
+  <a GPU>        Use only that GPU. Each GPU llama.cpp finds is listed by
+                 name with its free and total memory, e.g.
+                   NVIDIA GeForce RTX 2080 Ti - 9.8 of 11.0 GB free
+                   Quadro P6000 - 23.1 of 24.0 GB free
+
+  For example, with a fast card and a big card: choose the RTX 2080 Ti
+  for speed with models that fit in it, or the Quadro P6000 for capacity
+  with big models.
+
+  The GPU CAN'T BE CHANGED WHILE A MODEL IS LOADED: the field shows
+  "(locked)", and trying to change it explains why. Type /unload first,
+  change the GPU, then load the model again. The same applies to the
+  /gpu command:
+
+    /gpu            list the GPUs and the current setting
+    /gpu 2          use GPU number 2 from that list
+    /gpu auto       automatic
+    /gpu cpu        CPU only
+
+  The setting is saved, and is stored by the GPU's name, so it survives
+  restarts. If that GPU isn't found later, loading fails with a message
+  listing the GPUs that are available.
+
+  Ollama models aren't affected by this setting; Ollama chooses its own
+  GPUs.
+
+RESERVING GPU MEMORY
+
+  When fitting a model, chat_killer leaves 1 GB free on each GPU for your
+  desktop and other programs. To change that, start chat_killer with
+  CHAT_KILLER_GPU_RESERVE_MB set, for example 2 GB on a GPU that also
+  drives your monitors:
+
+    CHAT_KILLER_GPU_RESERVE_MB=2048 chat_killer
+
+
+================================================================================
+ 7. MODEL NICKNAMES
+================================================================================
+
+You can give any model a nickname, such as "Rosie". The nickname is part
+of that model's saved parameters, so it is remembered across sessions,
+restarts and reloads.
+
+SETTING A NICKNAME
+
+  * In the parameter menu (when loading, or with F3): the "Nickname"
+    field at the top.
+  * With a command while the model is loaded:
+        /name Rosie          set the nickname
+        /name                clear it (go back to the real name)
+    /mnick and /modelnick do the same thing.
+
+Nickname rules: spaces are replaced with "_", control characters are
+removed, and the length is capped at 32 characters.
+
+WHAT A NICKNAME DOES
+
+  * The model's replies are labelled with it:  <Rosie> Hello!
+  * The topic bar shows it, with the real name next to it:
+        Rosie (Qwen3-8B-Q4_K_M)
+  * The sidebar's MODELS list and all notices use it.
+  * Changing it posts an IRC-style notice:
+        -!- Qwen3-8B-Q4_K_M is now known as Rosie
+  * THE MODEL IS TOLD ITS NAME. Every request starts the system message
+    with "Your name is Rosie.", followed by your system prompt if you
+    have one. So in any session, old or new, the model knows what it is
+    called and answers to it.
+
+What it does NOT do: nicknames don't carry memories of past
+conversations between sessions. Each session only sends its own history.
+To give a model lasting knowledge (your name, preferences and so on), put
+it in that model's system prompt.
+
+Messages already in a log keep the name they were written under, just
+like IRC logs. Only new replies use the new nickname.
+
+
+================================================================================
+ 8. CHATTING
+================================================================================
+
+SENDING
+
+Type a message and press Enter. Your message appears straight away, and
+the model's reply streams in word by word, with a blinking block cursor
+at the end while it's being written.
+
+  * Alt+Enter puts a newline in your message.
+  * Pasted text keeps its newlines.
+  * To send a message that starts with "/", type it twice:
+    "//help" sends the text "/help" to the model.
+
+If no model is loaded, your text stays in the input line and a notice
+explains how to load one. If a model is still loading, or a reply is
+still being written, a status-bar message tells you, and your text is
+kept.
+
+STOPPING A REPLY
+
+Press Esc (or type /stop). Whatever was written so far is kept, and a
+"generation stopped" notice is added. If nothing had been written yet,
+the empty reply is removed.
+
+REGENERATING
+
+/retry (or /regen) deletes everything after your last message, including
+the last reply and any notices after it, and asks the model again.
+
+AFTER A REPLY
+
+The status bar briefly shows statistics, e.g.
+"33 tokens in 1.7s, 19.3 tok/s". The token count is approximate: it
+counts the streamed pieces of text.
+
+If the model sends back nothing, you get "-!- the model returned an empty
+reply". If the server reports an error, it appears as a red "-!-" line and
+the empty reply is removed.
+
+WHAT THE MODEL SEES
+
+For each reply, chat_killer sends:
+
+  1. A system message (if there is one): "Your name is <nickname>." if
+     the model has a nickname, then the model's system prompt.
+  2. As much of this session's recent conversation as fits in the
+     context window.
+
+Notices and errors (the "-!-" lines) are never sent to the model.
+
+AUTOMATIC CONTEXT TRIMMING
+
+Long conversations would eventually overflow the model's context window.
+To prevent this, chat_killer works backwards from your latest message
+and includes older messages until a budget is used up:
+
+  * It estimates about 3 bytes of text per token, plus 8 tokens per
+    message (a deliberately cautious estimate).
+  * It leaves room for the reply: the Max tokens value (up to half the
+    context), or a quarter of the context if Max tokens is unlimited.
+  * The system prompt and nickname count against the budget too.
+  * If Context size is 0 ("model default"), 4096 is assumed for this
+    estimate.
+  * Your latest message is always included.
+
+Older messages that don't fit are left out of the request, but they stay
+in your log on screen and on disk.
+
+Two consecutive messages from the same side (for example, two of your
+messages in a row after a failed reply) are joined into one. The
+conversation sent to the model always starts with one of your messages.
+Many chat templates require these rules.
+
+
+================================================================================
+ 9. SESSIONS, CHAT LOGS AND MULTIPLAYER CHATS
+================================================================================
+
+A session is a separate conversation, like an IRC channel. Each one is
+saved automatically to its own file, so a session IS its chat log.
+
+  * The model is shared: switching sessions does not change or reload
+    the model.
+  * Each session keeps its own history, and only that history is sent
+    to the model.
+  * Sessions are listed in the order they were created.
+  * The last session you used is reopened when you next start the
+    program.
+
+CREATING
+    Ctrl+N                  new session with an automatic name
+                            ("chat-1", "chat-2", ...)
+    /new [name]             new session, optionally named
+                            (/join and /j work too)
+    n  (in the sidebar)     ask for a name, then create it
+
+SWITCHING
+    Alt+1 ... Alt+9         jump to session 1-9 (Alt+0 = session 10)
+    Alt+Up / Alt+Down       previous / next session
+    Ctrl+X                  next session (for terminals without Alt)
+    Sidebar + Enter         open the selected session
+    Mouse click             click a session in the sidebar
+
+RENAMING
+    /rename <name>          rename the current session (/topic works too)
+    /rename                 ask for the new name in a dialog
+    r  (in the sidebar)     rename the selected session
+
+  Name rules: a leading "#" is removed, spaces become "-", at most 40
+  characters, and an empty name becomes "untitled".
+
+CLEARING
+    /clear                  delete all messages in the current session
+                            (asks first)
+
+DELETING
+    /delete                 delete the current session and its file
+                            (asks first; /part and /close work too)
+    d or Delete (sidebar)   delete the selected session (asks first)
+
+  If you delete your last session, a fresh "#main" is created.
+  If a reply is being written into a session, it is stopped first.
+
+EXPORTING
+    /export   (or /log)     write the current session as an irssi-style
+                            plain-text log file
+
+  The file goes to the logs folder (section 17), named
+  "<session-name>-<id>.log", and looks like this:
+
+    --- Log opened Nov 15 2026 08:07:12 (#main)
+    08:07 <john> hello there
+    08:07 <Rosie> Hi! How can I help?
+    08:08 -!- generation stopped
+    --- Log closed Nov 15 2026 09:30:00
+
+  Multi-line messages are indented to line up under the first line.
+
+MULTIPLAYER CHATS
+
+  A multiplayer chat has several models (up to 4) taking part in the
+  same conversation. You talk to all of them, and they can answer each
+  other. A chat becomes multiplayer when you invite a second model; it
+  is shown with "&" instead of "#" (e.g. "&debate"), and the top bar
+  lists its members with a dot each: filled when loaded, a spinner while
+  loading or replying, hollow when not loaded yet.
+
+  ADDING AND REMOVING MODELS
+
+    /invite                 pick a saved model to add
+    /invite <name>          add a saved model by its (nick)name
+    /invite <file.gguf>     add a GGUF file
+    /invite ollama:<name>   add an Ollama model
+    /kick <name>            remove a model from the chat
+    /party                  list the members and where each one runs
+    /party off              make it a normal chat again
+    /rounds <0-10>          set extra rounds (see below)
+
+  If a model is already loaded when you invite another, the loaded one
+  becomes the first member. While a multiplayer chat is open, dropping a
+  .gguf file or choosing a model in the sidebar or Ollama browser also
+  adds it to the chat (after the usual parameter menu).
+
+  The members are saved with the chat. They are loaded when you send a
+  message, so reopening the chat later brings back the same cast.
+
+  MEMORY
+
+  Every member stays loaded while the chat is in use, so replies don't
+  wait for models to load. With "Automatic" GPU selection (section 6.5),
+  members are spread out one per GPU where possible:
+
+    * Among the GPUs that can hold a member whole, it goes on the one
+      running the fewest chat_killer models; if that's a tie, the one
+      where it fits most tightly, which keeps big GPUs free for big
+      models.
+    * When several members load together (e.g. reopening the chat), the
+      biggest loads first.
+    * A member that fits on no GPU whole is split across all GPUs and
+      the CPU, like a big model in a normal chat.
+
+  So with a Quadro P6000 (24 GB) and an RTX 2080 Ti (11 GB), a 27B model
+  and an 8B model end up as 27B on the P6000 and 8B on the 2080 Ti. If
+  you chose one specific GPU in Settings, every member goes there.
+
+  Before loading a GGUF member, chat_killer checks that it can fit in
+  the free GPU memory plus available RAM. If not, it refuses with
+  "not enough memory to keep <model> loaded with the others", and the
+  chat carries on without that member until you /kick someone or free
+  memory. Ollama members are managed by Ollama.
+
+  WHO REPLIES
+
+  After each of your messages:
+
+    * Every member replies in turn, in the order they joined. Each one
+      sees everything said so far, including the other models' replies,
+      so they can agree, disagree and answer each other.
+    * Start a message with @Name to have only that member reply, e.g.
+      "@Rosie what do you think?". A unique beginning of the name is
+      enough ("@ro").
+    * With /rounds N, after everyone has replied, they keep the
+      conversation going on their own for N more rounds (up to 10).
+    * Esc stops the current reply and cancels the remaining turns.
+
+  If a member fails to reply, its error is shown and the others carry
+  on. The status bar shows who is replying and how many turns remain,
+  e.g. "Rosie: 41 tok 23.4 t/s (+3 turns)".
+
+  HOW EACH MODEL SEES THE CHAT
+
+  Each member is told its name, who else is in the chat (you and the
+  other models), and to reply only as itself, plus its own system
+  prompt. It sees its own earlier replies as its own, and everyone
+  else's messages labelled with their names ("john: ...", "Rosie: ...").
+  Giving members nicknames (section 7) makes the conversation easier for
+  them, and for you, to follow. /retry replays the whole round.
+
+
+================================================================================
+ 10. THE SIDEBAR
+================================================================================
+
+The sidebar has two lists.
+
+SESSIONS
+  Each row shows:
+    * a number 1-9, then 0 for the tenth session (the Alt+number
+      shortcut),
+    * "#", or a spinner while a reply is being written into that session,
+    * the session name (bold red for the current session),
+    * on the right, the number of chat messages (yours and the model's).
+
+MODELS
+  Every model you have loaded or saved parameters for, most recently used
+  first. Each row shows:
+    * a dot if it is the loaded model,
+    * its nickname (or its real name),
+    * "g" for GGUF or "o" for Ollama.
+  When the list is empty it says "drop a .gguf / F4".
+
+USING THE SIDEBAR
+
+Press Tab to move focus to the sidebar (its header turns solid red), and
+Tab or Esc to go back to the input line. Selection moves through
+SESSIONS and then on into MODELS as one continuous list.
+
+    Up / k             move up
+    Down / j           move down
+    Home / g           first item
+    End / G            last item
+    Enter, Space, l    on a session: open it (focus returns to input)
+                       on a model:   open its load menu (6.4)
+    e or p             on a model: edit its saved parameters without
+                       loading it
+    r                  on a session: rename it
+    n                  create a new session (asks for a name)
+    d or Delete        on a session: delete it (asks first)
+                       on a model:   forget its saved parameters (asks
+                       first; the model file itself is NOT touched)
+
+After you load a model from the sidebar, focus goes back to the input
+line so you can type straight away.
+
+Ctrl+B (or /sidebar) shows or hides the sidebar.
+
+
+================================================================================
+ 11. THE SETTINGS MENU AND COLOUR THEMES
+================================================================================
+
+Press F2 (or Ctrl+G, or type /settings, /set or /config). The top of the
+dialog shows the data folder. Buttons: Save, Defaults, Cancel.
+
+The built-in engine needs no settings: GGUF models just work. Per-model
+options such as context size, threads and GPU layers are in the model
+parameter menu (section 12).
+
+  GPU
+      Where GGUF models run: Automatic, CPU only, or one specific GPU.
+      Locked while any model is loaded. See section 6.5.
+      Default: Automatic
+
+  Your nick
+      Your name as shown on your messages. Spaces become "_".
+      Default: your login name ($USER or $USERNAME), or "you".
+      You can also change it with /nick <name>.
+
+  Colour theme
+      The interface's colours. Change it with Left/Right (or Enter or
+      Space). The whole screen previews the theme immediately. Save
+      keeps it; Esc or Cancel goes back to the theme you had.
+      Default: crimson
+
+  Load timeout (s)
+      How long to wait for an Ollama model to load before giving up,
+      5 to 86400 seconds. (Loading GGUF files on the built-in engine
+      has no time limit.)
+      Default: 180
+
+  Ollama URL
+      Address of your own Ollama server, if you run one. It is used
+      as-is and never stopped. Use plain http:// (see section 20).
+      "http://" is added if you leave it out.
+      Default: http://127.0.0.1:11434
+
+  Auto-start Ollama
+      On or off. When on, and no server is running at the Ollama URL,
+      chat_killer starts a private Ollama server on a free port and
+      stops it on exit (section 6.2). Turn it off if you only want to
+      use an Ollama server you manage yourself.
+      Default: on
+
+  Ollama program
+      The ollama executable used for auto-start: a name on your PATH or
+      a full path, e.g. /usr/local/bin/ollama.
+      Default: ollama
+
+  Ollama keep-alive
+      How long Ollama keeps the model in memory while idle, in Ollama's
+      own format: "30m", "2h", "-1" (forever), "0" (unload right away).
+      Default: 30m
+
+  Mouse support
+      On or off (Enter or Space toggles it). Takes effect immediately.
+      Needed for highlighting and copying with the mouse (section 15).
+      Default: on
+
+APPLYING CHANGES
+  * Settings are saved when you press Save (or Ctrl+S).
+  * If you change the Ollama URL while an Ollama model is loaded, type
+    /reload to reconnect.
+
+COLOUR THEMES
+
+  Every theme keeps the black background and changes the accent colours
+  (bars, borders, nicks, highlights and code blocks):
+
+    crimson    red on black (the default and original look)
+    emerald    green
+    cobalt     blue
+    amber      orange
+    amethyst   purple
+    mono       greys only
+
+  Besides the Settings menu, you can use the command:
+
+    /theme            show the current theme and list them all
+    /theme cobalt     switch to cobalt and save it
+
+  The theme is saved in config.json and used every time chat_killer
+  starts.
+
+
+================================================================================
+ 12. MODEL PARAMETERS REFERENCE
+================================================================================
+
+These appear in the parameter menu and are saved separately for every
+model. "[reload]" means the value only takes effect when the model is
+loaded; changing it on a loaded model reloads it automatically.
+
+  Field            Default    Allowed range      What it does
+  -----            -------    -------------      ------------
+  Nickname         (empty)    up to 32 chars     A name for the model;
+                                                 see section 7.
+
+  System prompt    "You are a any text           Instructions sent as the
+                   helpful                       system message on every
+                   assistant."                   request. Empty = none.
+
+  Temperature      0.8        0 to 5             Randomness. Lower is
+                                                 more focused and
+                                                 predictable; higher is
+                                                 more creative. Typical
+                                                 0.2 to 1.0.
+
+  Top-p            0.95       0 to 1             Nucleus sampling: only
+                                                 consider the most likely
+                                                 words whose probabilities
+                                                 add up to this value.
+
+  Top-k            40         0 to 100000        Only consider the k most
+                                                 likely words. 0 = off.
+
+  Min-p            0.05       0 to 1             Drop words less likely
+                                                 than min_p times the most
+                                                 likely word.
+
+  Repeat penalty   1.1        0 to 5             Discourages repetition.
+                                                 1.0 = off.
+
+  Max tokens       -1         -1 to 10000000     Maximum length of a
+                                                 reply. -1 = no limit
+                                                 (the model decides).
+
+  Seed             -1         -1 to 4294967295   Random seed. The same
+                                                 seed and settings give
+                                                 repeatable output.
+                                                 -1 = random.
+
+  Context size     4096       0 to 10000000      The context window in
+                                                 tokens (how much the
+                                                 model can "see").
+                                                 0 = model default; the
+                                                 built-in engine caps
+                                                 that at 8192 to save
+                                                 memory. [reload]
+
+  GPU layers       -1         -1 to 100000       How many layers to put
+                                                 on the GPU. -1 =
+                                                 automatic: as many as
+                                                 fit in free GPU memory,
+                                                 the rest on the CPU
+                                                 (section 6.5). 0 = CPU
+                                                 only. Any other number
+                                                 is used as given.
+                                                 [reload]
+
+  CPU threads      0          0 to 4096          Threads used for work on
+                                                 the CPU. 0 = automatic
+                                                 (about one per physical
+                                                 core). [reload]
+
+Invalid values (a letter where a number is needed, or a number out of
+range) are rejected with a red message naming the field and the allowed
+range.
+
+How the values map to each backend:
+
+  Parameter        Built-in engine                Ollama "options"
+  ---------        ---------------                ----------------
+  Temperature      temp sampler (0 = greedy)      temperature
+  Top-p            top-p sampler (if < 1)         top_p
+  Top-k            top-k sampler (if > 0)         top_k
+  Min-p            min-p sampler (if > 0)         min_p
+  Repeat penalty   penalty over last 64 tokens    repeat_penalty
+  Max tokens       reply length limit (if >= 0)   num_predict (only if >= 0)
+  Seed             sampler seed (if >= 0)         seed (only if >= 0)
+  Context size     context window                 num_ctx (only if > 0)
+  GPU layers       layers offloaded (if >= 0)     num_gpu (only if >= 0)
+  CPU threads      threads (if > 0)               num_thread (only if > 0)
+
+"If" / "only if" means that when the value is at its "default" setting,
+it is not applied, so the engine or Ollama uses its own default. With a
+temperature of 0, the engine always picks the most likely word, which
+makes replies repeatable.
+
+Memory tip: a bigger context size needs more RAM/VRAM. If a model fails
+to load or crashes, try a smaller context size or fewer GPU layers.
+
+
+================================================================================
+ 13. KEYBOARD REFERENCE
+================================================================================
+
+GLOBAL (work anywhere unless a dialog is open)
+
+  F1                       Help (keys and commands)
+  F2      Ctrl+G           Settings
+  F3      Ctrl+P           Parameters of the loaded model
+  F4      Ctrl+O           Ollama model browser
+  Ctrl+N                   New session
+  Alt+1 ... Alt+9, Alt+0   Jump to session 1-10
+  Alt+Up / Alt+Down        Previous / next session
+  Ctrl+X                   Next session
+  Ctrl+B                   Show / hide the sidebar
+  Tab / Shift+Tab          Switch focus between input and sidebar
+  PageUp / PageDown        Scroll the chat a page
+  Shift+Up / Shift+Down    Scroll the chat one line
+  Ctrl+Home / Ctrl+End     Scroll to the top / bottom
+  Esc                      Clear a text highlight; otherwise stop the
+                           reply being written (and, in a multiplayer
+                           chat, the remaining turns); otherwise
+                           leave the sidebar; otherwise jump back to the
+                           bottom of the chat
+  Ctrl+Y                   Copy the model's last reply
+  Ctrl+C                   Copy the highlighted text if there is any;
+                           otherwise quit (it quits inside dialogs too)
+  Ctrl+Q                   Quit
+
+  Esc also clears a text highlight first, if there is one.
+  Highlighting and copying with the mouse is described in section 15.
+
+INPUT LINE
+
+  Enter                    Send the message, or run the command
+  Alt+Enter                Insert a newline
+  Up / Down                Previous / next entry in the input history
+  Left / Right             Move the cursor
+  Ctrl+Left / Ctrl+Right   Move by word (Alt+Left / Alt+Right too)
+  Alt+B / Alt+F            Move back / forward one word
+  Home / End               Start / end of line (Ctrl+A / Ctrl+E too)
+  Backspace / Delete       Delete the character before / under the cursor
+  Ctrl+H                   Same as Backspace
+  Ctrl+D                   Delete the character under the cursor
+  Ctrl+W                   Delete the word before the cursor
+  Ctrl+Backspace           Delete the word before the cursor
+  Alt+Backspace            Delete the word before the cursor
+  Ctrl+U                   Delete everything before the cursor
+  Ctrl+K                   Delete everything after the cursor
+
+  The input history keeps up to 500 entries for this run of the program.
+  It is not saved when you quit. Pressing Down past the newest entry
+  brings back whatever you were typing before.
+
+SIDEBAR (when focused) - see section 10.
+
+DIALOGS - see section 16.
+
+
+================================================================================
+ 14. COMMAND REFERENCE
+================================================================================
+
+Type commands in the input line, starting with "/". Commands are not
+case-sensitive. Words separated by "|" do the same thing.
+
+MODELS
+
+  /load <path>               Open the load menu for a .gguf file.
+  |open
+  /ollama [name]             No name: open the Ollama browser.
+  |models                    With a name: open the load menu for that
+                             Ollama model.
+  /pull [name]               Download an Ollama model. No name: ask.
+  /pull cancel | stop        Cancel the download in progress.
+  /unload                    Unload the current model.
+  /reload                    Reload the current model with its saved
+                             parameters, without the menu. If nothing is
+                             loaded, reloads the most recently used saved
+                             model.
+  /params | p                Edit the loaded model's parameters.
+  /system <text>             Set the loaded model's system prompt and
+                             save it. "/system" alone clears it.
+  /name <nickname>           Set the loaded model's nickname.
+  |mnick |modelnick          "/name" alone clears it.
+
+CHAT
+
+  /retry | regen             Regenerate the last reply (in a multiplayer
+                             chat: the whole round).
+  /invite [model] | add      Add a model to this chat (multiplayer).
+  /kick <name> | remove      Remove a model from a multiplayer chat.
+  /party | members           List the members; /party off ends it.
+  /rounds <0-10>             Extra rounds the models talk on their own.
+  /gpu [auto|cpu|N]          Show or change the GPU setting.
+
+  Agent chats (chat_killer-agent only, section 22):
+  /agent [<folder> | off]    Make this an agent chat with that workspace.
+  /steps <1-100>             Tool steps the agent may take per message.
+  /permissions ask | auto    Ask before every tool call, or not.
+  /stop                      Stop the reply being written.
+  //text                     Send "/text" to the model as a normal message.
+
+SESSIONS
+
+  /new [name]  | join | j    Create a session (automatic name if none).
+  /rename [name] | topic     Rename the current session (asks if no name).
+  /delete | part | close     Delete the current session (asks first).
+  /clear                     Delete all messages in the current session
+                             (asks first).
+  /export | log              Save the session as a .log text file.
+  /copy | yank [all | N]     Copy the last reply, the Nth most recent
+                             reply, or the whole session (all).
+
+OTHER
+
+  /settings | set | config   Open the settings menu.
+  /nick <name>               Change your own nick.
+  /theme [name] | colors     Switch colour theme, or list them.
+  /sidebar                   Show / hide the sidebar.
+  /help | h | ?              Show help.
+  /quit | exit | q           Quit.
+
+Unknown commands give: "unknown command /xyz - type /help".
+
+
+================================================================================
+ 15. MOUSE SUPPORT, HIGHLIGHTING AND COPY & PASTE
+================================================================================
+
+When Mouse support is on (the default, see section 11):
+
+  * Scroll wheel             scroll the chat 3 lines at a time
+  * Click a session          switch to it
+  * Click a saved model      open its load menu
+  * Click the chat or input  move keyboard focus to the input line
+  * Drag in the chat         highlight text and copy it (see below)
+  * Double-click a message   copy that whole message
+
+Mouse clicks are ignored while a dialog is open.
+
+HIGHLIGHTING TEXT
+
+Press the left mouse button anywhere in the chat and drag. The text you
+pass over is highlighted in red, character by character, across as many
+lines and messages as you like.
+
+  * Drag past the top or bottom edge of the chat to scroll while you
+    select, to reach text that is off screen.
+  * Release the button to copy the highlighted text. The status bar
+    confirms it, e.g. "copied 105 characters to the clipboard".
+  * The highlight stays on screen until you click somewhere, press Esc,
+    switch sessions or resize the window.
+  * A single click without dragging just clears any highlight.
+
+Copied text is cleaned up so it reads like the original message:
+
+  * A sentence that the screen wrapped onto several lines is copied as
+    one line, with the hanging indent removed.
+  * Real line breaks in a message (paragraphs, code) are kept.
+  * If your selection starts on a message's first line and includes the
+    "HH:MM <nick>" prefix, the prefix is copied too, like an IRC log.
+  * The blinking cursor shown while a reply is streaming is never
+    copied.
+
+COPYING WHOLE MESSAGES
+
+  Double-click            Copies one entire message exactly as it was
+                          written (no time or nick prefix), and
+                          highlights it.
+  Ctrl+Y                  Copies the model's most recent reply.
+  /copy                   Same as Ctrl+Y. (/yank works too.)
+  /copy 2                 Copies the 2nd most recent reply (any N).
+  /copy all               Copies the whole session as an IRC-style log.
+
+CTRL+C
+
+  * With text highlighted, Ctrl+C copies it and clears the highlight.
+    It does NOT quit.
+  * With nothing highlighted, Ctrl+C quits the program, as before.
+    Ctrl+Q always quits.
+
+WHERE THE COPY GOES (HOW THE CLIPBOARD WORKS)
+
+chat_killer uses two methods together, so copying works in as many
+setups as possible:
+
+  1. It asks your TERMINAL to set the clipboard, using the standard
+     "OSC 52" escape code. This works in kitty, WezTerm, iTerm2,
+     Alacritty, foot, Windows Terminal, Ghostty and others, and also
+     over SSH. Inside tmux, set "set -g set-clipboard on" in
+     ~/.tmux.conf.
+  2. It also hands the text to your system's clipboard tool, if one is
+     installed:
+       Linux (Wayland)    wl-copy        (package: wl-clipboard)
+       Linux (X11)        xclip, or xsel
+       macOS              pbcopy         (always present)
+       Windows / WSL      PowerShell's Set-Clipboard
+
+The status bar tells you which method was used: "(via xclip)" and so
+on, or "via your terminal (OSC 52)" when only the terminal method was
+available. Very large selections (over about 75,000 characters) are too
+big for the terminal method, so for those you need one of the tools
+above.
+
+PASTING
+
+Paste with your terminal's normal paste key (usually Ctrl+Shift+V, or
+Cmd+V on macOS; right-click or middle-click in some terminals). The text
+goes into the input line, with its line breaks kept. Inside a dialog,
+pasted text goes into the field being edited. Pasting a .gguf file path
+opens the load menu instead (section 6.1).
+
+USING YOUR TERMINAL'S OWN SELECTION INSTEAD
+
+If you prefer your terminal's built-in selection, either:
+
+  * hold Shift while dragging (works in most terminals; on macOS
+    Terminal / iTerm2 it may be Option or Fn), or
+  * turn Mouse support off in Settings (F2). This takes effect
+    immediately. chat_killer's own highlighting needs Mouse support, so
+    then use Ctrl+Y and /copy for whole messages.
+
+You can also /export the session and copy from the log file.
+
+
+================================================================================
+ 16. DIALOGS: HOW TO USE THEM
+================================================================================
+
+FORM DIALOGS (Settings, Load model, Parameters)
+
+  A small arrow marks the selected field. Below the list, a help line
+  describes the selected field. Any error appears below that in red,
+  and the buttons are at the bottom.
+
+  Moving around:
+    Up / Down, Tab / Shift+Tab   move between fields and buttons
+    Left / Right                 move between buttons (when on a button)
+
+  Editing a field:
+    Enter                        start editing the selected field
+    typing a character           start editing, REPLACING the old value
+    Backspace / Delete           start editing, keeping the old value
+    Space or Enter               on an on/off field: toggle it
+    (while editing)
+      Enter or Down or Tab       accept and move to the next field
+      Up or Shift+Tab            accept and move to the previous field
+      Esc                        cancel this edit (the old value stays)
+      the usual input-line keys  (Ctrl+W, Ctrl+U, Home, End, ...)
+    Pasting into a field inserts the text (newlines become spaces).
+
+    Each value is checked when you accept it. If it's invalid, you stay
+    in the field with an error message until you fix it or press Esc.
+
+  Buttons:
+    Enter or Space on a button   press it
+    Ctrl+S                       press the first button (Save / Load /
+                                 Apply) from anywhere
+    Esc (not editing)            close the dialog without saving
+
+  If the window is too short to show every field, the list scrolls to
+  keep the selected field visible.
+
+TEXT PROMPTS (pull a model, rename, new session)
+
+    type the text, then Enter = OK, Esc = cancel.
+    An empty answer does nothing.
+
+CONFIRMATIONS (delete, clear, forget model)
+
+    y or Enter = yes,   n or Esc = no.
+
+HELP (F1)
+
+    Up/Down, j/k, PageUp/PageDown scroll. Any other key closes it.
+
+
+================================================================================
+ 17. FILES AND DATA STORAGE
+================================================================================
+
+LOCATION
+
+chat_killer keeps everything in one folder. The first match in this list
+wins:
+
+  1. $CHAT_KILLER_HOME                (if this environment variable is set)
+  2. %APPDATA%\chat_killer            (Windows)
+  3. $XDG_DATA_HOME/chat_killer       (if XDG_DATA_HOME is set)
+  4. ~/.local/share/chat_killer       (Linux and macOS default)
+
+The Settings dialog shows the folder in use.
+
+CONTENTS
+
+  config.json
+      Your settings, every model's saved parameters (nickname included),
+      when each model was last used, and which session was open last.
+
+  sessions/<id>.json
+      One file per session, holding its name, creation and update times,
+      and every message (role, text, time, nick).
+
+  logs/<name>-<id>.log
+      Plain-text logs created by /export.
+
+  engine.log
+      Everything the built-in llama.cpp engine printed during the
+      current run: model details, memory use, warnings and errors. It is
+      started fresh each time chat_killer starts. Check it first when a
+      GGUF model fails to load.
+
+  ollama.log
+      Output of the private Ollama server, if chat_killer started one
+      (section 6.2). Started fresh each time that server starts.
+
+PROGRAM FILES (separate from your data)
+
+  Single-file version: unpacked into ~/.cache/chat_killer/ (or
+  $XDG_CACHE_HOME/chat_killer, or $CHAT_KILLER_CACHE_DIR). It's safe to
+  delete at any time; it is recreated on the next run.
+  Arch package: /usr/lib/chat_killer/, managed by pacman.
+
+SAFETY
+
+  * Every save writes a temporary file and then swaps it into place, so
+    a crash or power cut can't leave a half-written file.
+  * If config.json can't be read (for example, after a bad hand edit),
+    it is renamed to config.json.bak, defaults are used, and an error
+    notice tells you. Your old file is not lost.
+  * A session file that can't be read is skipped with a warning; the
+    others still load.
+  * Sessions are saved whenever a message is added or a reply finishes,
+    and once more when you quit.
+
+BACKUPS AND MOVING
+
+  To back up or move chat_killer to another computer, copy the whole data
+  folder. Saved GGUF models are remembered by their full file path, so if
+  your model files move you'll need to load them again from their new
+  location.
+
+  The files are plain JSON and safe to read. Edit them only while
+  chat_killer is closed.
+
+UPGRADING FROM THE OLD NAME
+
+  Earlier test builds were called "redline" and stored data in
+  ~/.local/share/redline (and used REDLINE_HOME). To keep that data,
+  move or rename that folder to ~/.local/share/chat_killer before first
+  starting chat_killer.
+
+
+================================================================================
+ 18. HOW IT WORKS UNDER THE HOOD
+================================================================================
+
+This section is for the curious, and for troubleshooting.
+
+THREADS
+
+The interface never waits for the model or the network. Loading,
+generating, listing and pulling all happen on background threads, which
+send results back to the interface. The screen redraws about 8 times a
+second, and immediately on any key press or new text.
+
+THE BUILT-IN ENGINE
+
+  * chat_killer carries its own llama.cpp. In the prebuilt version it is
+    a set of private libraries in chat_killer's own lib folder, linked
+    so that only that folder is searched (it takes priority even over
+    LD_LIBRARY_PATH). In a source build it is linked into the program.
+    Either way it never uses a libllama or libggml installed on your
+    system, and it doesn't start any process or open any port.
+  * CPU and GPU selection (prebuilt version): at startup, llama.cpp
+    loads its "backends" from that lib folder. It gives each CPU variant
+    a score for your processor and keeps the best one it can run. It
+    also loads the Vulkan backend if the Vulkan loader (libvulkan.so.1)
+    is installed; if no Vulkan device is found, that backend just stays
+    unused. With GPU layers at -1 (automatic), llama.cpp then puts as
+    much of the model on the GPU as fits.
+  * Each loaded model has its own thread, which owns the model and
+    handles its replies. Normally there is exactly one; a multiplayer
+    chat has one per member. When a model is unloaded, the next load
+    waits until its memory has really been freed, so two big models
+    never overlap in memory by accident. Loads happen one at a time.
+  * Loading a model: the file is checked for the GGUF signature. With
+    GPU layers on automatic, llama.cpp's own memory fitting
+    (common_fit_params) works out the layer split for the chosen GPUs,
+    leaving 1 GB free on each. The model is then loaded, and a context
+    is created with your context size and thread count (batch size 512).
+    If GPU memory still runs out, the model is reloaded on the CPU.
+  * Each reply: the conversation is formatted with the model's own chat
+    template (built into the GGUF file). Templates llama.cpp doesn't
+    recognise fall back to the common "ChatML" format. The text is then
+    tokenised and processed, and the reply is generated one token at a
+    time and streamed to the screen.
+  * Prompt caching: the engine remembers which tokens are already in
+    the model's memory (the KV cache). A follow-up message in the same
+    session only processes what's new, so replies start quickly even in
+    long chats. Switching sessions means the next reply re-reads that
+    session's history once.
+  * Sampling applies, in order: repeat penalty, top-k, top-p, min-p,
+    temperature, then a seeded random pick. With temperature 0 it always
+    takes the most likely token.
+  * A reply ends when the model produces its end-of-turn token, when
+    Max tokens is reached, when you press Esc, or when the context
+    window is full (you get a notice in that case).
+  * Characters split across several tokens are held back until complete,
+    so the text never shows broken characters mid-stream.
+  * llama.cpp's own messages (normally printed to the terminal) are
+    written to engine.log instead, so they can't spoil the interface.
+
+OLLAMA
+
+  Find server:    GET  /api/version   (is a server already running?)
+  Private server: "ollama serve" with OLLAMA_HOST=127.0.0.1:<free port>
+  List models:    GET  /api/tags
+  Load:           POST /api/generate  (empty prompt, with keep_alive and
+                                       options, to load it into memory)
+  Chat:           POST /api/chat      (streaming)
+  Pull:           POST /api/pull      (streaming progress)
+  Unload:         POST /api/generate  with keep_alive = 0
+
+  A private server is stopped with a polite termination signal first (so
+  it can shut down its model runners), and forcibly after 3 seconds if it
+  hasn't exited. If it stops unexpectedly while in use, chat_killer shows
+  an error.
+
+STOPPING A REPLY
+
+  Esc sets a stop flag. The engine checks it after every token; for
+  Ollama, the connection is closed, which makes Ollama stop generating.
+
+
+================================================================================
+ 19. TROUBLESHOOTING
+================================================================================
+
+"... is not a GGUF model file"  /  "... is too small to be a GGUF model"
+    The file isn't a GGUF model (or the download is incomplete).
+    Re-download it, and check the name ends in .gguf.
+
+"... unknown model architecture: '<name>'"
+    The model uses an architecture newer than the llama.cpp built into
+    your chat_killer. "chat_killer --version" shows which llama.cpp it
+    has, e.g. "chat_killer 0.4.1 (llama.cpp 212c547)". Brand-new model
+    families need a chat_killer built with a newer llama.cpp; until then,
+    run the model through Ollama if Ollama already supports it.
+    (0.4.1 added Inkling 2, among others.)
+
+"llama.cpp could not load ...  (see engine.log for details)"
+    Open engine.log in the data folder (section 17). Common causes:
+      - not enough memory: try a smaller model or a smaller quantisation
+        (e.g. Q4_K_M instead of Q8_0)
+      - a model architecture newer than the built-in llama.cpp: update
+        chat_killer, or run that model through Ollama instead
+      - a damaged download: re-download the file
+
+"chat_killer: ... is incomplete or damaged - please download it again"
+    The single file failed its integrity check. Download it again.
+
+"chat_killer: cannot start ...: Permission denied" (single file)
+    The cache folder is on a filesystem that doesn't allow running
+    programs ("noexec"). Set CHAT_KILLER_CACHE_DIR to a folder that does,
+    e.g.  export CHAT_KILLER_CACHE_DIR=~/apps/chat_killer-cache
+
+"version `GLIBC_2.39' not found"
+    Your Linux is older than the prebuilt version supports (section 2).
+    Build from source instead (section 3), or upgrade the system.
+
+The model runs on the CPU even though I have a GPU
+    * Install the Vulkan loader and your GPU's Vulkan driver (section 3).
+      Run "vulkaninfo --summary" (package vulkan-tools) to check that
+      Vulkan sees your GPU.
+    * Check that "GPU layers" isn't 0 in the parameter menu (F3).
+    * engine.log shows what llama.cpp found ("ggml_vulkan: ...").
+
+"failed to allocate Vulkan0 buffer" / "unable to allocate Vulkan0
+buffer"
+    Versions before 0.4.0 tried to put every layer of a big model on the
+    GPU. Update to 0.4.0 or newer: big models are now split between GPU
+    and CPU automatically (section 6.5). If you set GPU layers to a
+    fixed number, lower it or set it back to -1.
+
+"not enough memory to keep <model> loaded with the others"
+    A multiplayer chat would need more memory than is free. /kick a
+    member, use a smaller model or quantisation, or close other
+    programs.
+
+"the GPU chosen in Settings (...) was not found"
+    That GPU isn't visible to Vulkan right now (driver not loaded, card
+    removed). Pick another in Settings (F2 -> GPU) or use Automatic.
+
+The GPU field in Settings says "(locked)"
+    A model is loaded. Type /unload, change the GPU, then load again.
+
+"no compute backend could be loaded from ..."
+    The program's lib folder is incomplete. For the single file, delete
+    ~/.cache/chat_killer and run it again. For the package, reinstall it
+    with pacman -U.
+
+"could not create a context of N tokens ... try a smaller Context size"
+    There isn't enough memory for that context window. Lower Context
+    size in the parameter menu (F3).
+
+"the conversation (N tokens) does not fit in the context window"
+"the context window (N tokens) is full, so the reply was cut short"
+    Raise Context size (F3) if you have the memory, or start a new
+    session (Ctrl+N).
+
+Replies are slow
+    * The engine runs on the CPU unless you built a GPU version
+      (section 3).
+    * Use a smaller model or a smaller quantisation (Q4_K_M is a good
+      balance).
+    * Leave CPU threads at 0 (automatic); using every logical core is
+      often slower.
+
+"no Ollama server is running at ..., and Ollama is not installed"
+    Install Ollama, or set "Ollama program" in Settings if it's
+    installed somewhere unusual. You only need Ollama for Ollama models;
+    GGUF files work without it.
+
+"no Ollama server is running at ... - start Ollama, or turn on
+Auto-start Ollama in Settings (F2)"
+    Auto-start is off. Start Ollama yourself ("ollama serve" or
+    "sudo systemctl start ollama"), or turn Auto-start back on.
+
+"the private Ollama server did not start within 30s" / "... exited"
+    Check ollama.log in the data folder.
+
+"Ollama unavailable: cannot reach http://... "
+    The Ollama server stopped answering. Check that it's running and
+    that Settings -> Ollama URL is right.
+
+"HTTP 404 ... model 'xyz' not found"
+    That Ollama model isn't installed. Pull it with /pull xyz.
+
+My dropped file got pasted as text instead of loading
+    * Check the file really ends in .gguf.
+    * Check your terminal supports bracketed paste.
+    * Some terminals paste file paths in unusual ways. Try typing or
+      pasting the path and pressing Enter, or use /load <path>.
+
+Text is sent to the model when I drop a file
+    The pasted text didn't look like an existing .gguf path (or some of
+    it didn't). Use /load <path> to be explicit.
+
+F-keys don't work (common on macOS and in some terminals)
+    Use the Ctrl versions (Ctrl+G, Ctrl+P, Ctrl+O) or the commands
+    (/settings, /params, /ollama, /help). On macOS you may need Fn+F1.
+
+Alt+number doesn't switch sessions (macOS)
+    Set your terminal to use Option as Meta/Alt. In iTerm2: Profiles ->
+    Keys -> Left Option key -> Esc+. In Terminal.app: Profiles -> Keyboard
+    -> "Use Option as Meta key". Or use Ctrl+X, the sidebar, or the
+    mouse.
+
+I can't select text with the mouse
+    Make sure Mouse support is on in Settings (F2), then drag in the
+    chat area. For your terminal's own selection instead, hold Shift
+    while dragging (section 15).
+
+"copied ... via your terminal (OSC 52)" but nothing was copied
+    Your terminal doesn't accept OSC 52, or has it turned off. Either
+    install a clipboard tool (wl-clipboard or xclip on Linux), or turn
+    on clipboard access in your terminal's settings. Inside tmux, add
+    "set -g set-clipboard on" to ~/.tmux.conf. Some terminals
+    (e.g. GNOME Terminal) don't support OSC 52 at all, so the tool is
+    needed there.
+
+The model ignores earlier parts of a long conversation
+    Older messages are left out to fit the context window (section 8).
+    Raise Context size if you have the memory, or start a new session.
+
+The model's replies look broken, or carry on talking as me
+    The model's chat template may not be one llama.cpp recognises, so
+    the ChatML fallback was used (section 18). Use a GGUF that includes
+    its chat template (most recent "-Instruct" or "-Chat" GGUF files do),
+    or run that model through Ollama. Base (non-chat) models aren't
+    trained to hold a conversation.
+
+Timestamps are in UTC on Windows
+    This is a known limitation; see section 20.
+
+The colours look wrong
+    Use a terminal with 256-colour support, and check TERM
+    (e.g. TERM=xterm-256color).
+
+Everything is broken and I want a fresh start
+    Quit, then delete or rename the data folder (section 17).
+
+
+================================================================================
+ 20. KNOWN LIMITATIONS
+================================================================================
+
+  * No HTTPS for Ollama. The web client is built without encryption
+    support, to keep the program small. Ollama normally runs locally,
+    so use http:// addresses. A remote HTTPS Ollama server won't work
+    directly; use an SSH tunnel instead, e.g.
+        ssh -L 11434:localhost:11434 yourserver
+  * One model at a time, by design, except in multiplayer chats (up to
+    4 models, which need memory for all of them).
+  * Prebuilt versions are for Linux (x86_64 and aarch64) with glibc 2.39
+    or newer. Other systems can build from source.
+  * The prebuilt GPU support uses Vulkan. CUDA and ROCm need a source
+    build (section 3); in practice Vulkan performs close to them on most
+    GPUs.
+  * Because the engine runs inside chat_killer, a rare llama.cpp crash
+    on a badly damaged model file closes chat_killer too. Files without
+    the GGUF signature are refused up front to avoid this.
+  * The built-in engine uses llama.cpp's own chat-template support,
+    which covers the common model families but not every custom template.
+  * Timestamps use local time on Linux and macOS, but UTC on Windows.
+  * The token count and speed in the status bar are approximate.
+  * The context trimming estimate is cautious, not exact. It may leave
+    out a little more history than strictly needed.
+  * The input history is not saved between runs.
+  * "Thinking" output that some models send separately from the answer
+    is not shown. Only the answer text is.
+  * Only basic Markdown formatting: code fences are coloured, but bold,
+    headings and tables are shown as plain text.
+  * Drag and drop depends on your terminal pasting the file's path.
+  * Text highlighting works in the chat area only, not in dialogs or the
+    input line. To copy from the input line, use your terminal's own
+    selection (Shift+drag).
+
+
+================================================================================
+ 21. QUICK REFERENCE CARD
+================================================================================
+
+  LOAD A MODEL           drop a .gguf on the window  |  F4 for Ollama
+  NICKNAME IT            /name Rosie
+  MULTIPLAYER            /invite, @Name, /rounds N, /party, /kick
+  CHOOSE GPU             F2 -> GPU (unload first), /gpu
+  SEND                   Enter          NEWLINE        Alt+Enter
+  STOP REPLY             Esc            RETRY          /retry
+  HELP                   F1             SETTINGS       F2 / Ctrl+G
+  MODEL PARAMS           F3 / Ctrl+P    OLLAMA         F4 / Ctrl+O
+  NEW SESSION            Ctrl+N         SWITCH         Alt+1..9, Alt+Up/Down
+  SIDEBAR FOCUS          Tab            HIDE SIDEBAR   Ctrl+B
+  SCROLL                 PgUp / PgDn, Shift+Up/Down, mouse wheel
+  HIGHLIGHT & COPY       drag in chat   COPY MESSAGE   double-click
+  COPY LAST REPLY        Ctrl+Y, /copy  COPY SESSION   /copy all
+  EXPORT LOG             /export        UNLOAD         /unload
+  THEME                  F2, /theme     LIST THEMES    /theme
+  QUIT                   Ctrl+Q, /quit  (Ctrl+C with nothing highlighted)
+  CHECK INSTALL          chat_killer --selftest model.gguf
+  AGENT CHAT             /agent <folder>  (chat_killer-agent only, section 22)
+
+
+================================================================================
+ 22. AGENT CHATS (chat_killer-agent)
+================================================================================
+
+WHAT IT IS
+
+  chat_killer-agent is a separate program: chat_killer plus "agent
+  chats", in which the model can use tools on the files in a folder you
+  choose (the WORKSPACE). You ask "why does this build fail?" or "add a
+  --verbose flag", and the model lists folders, reads and searches
+  files, changes them and runs commands by itself until it's done.
+
+  It never changes anything without asking: every file change is shown
+  to you as a diff, and every command as its command line, and happens
+  only when you press y. Changes can be taken back with /undo, and
+  commands run in a sandbox.
+
+  Everything runs locally, on the built-in engine (or Ollama). Nothing
+  is sent anywhere.
+
+  The normal chat_killer contains none of this. It can't use tools, and
+  it opens agent chats read-only (see "Both programs" below).
+
+MODES: WHAT THE AGENT MAY DO
+
+  Each agent chat has a mode. Change it any time with /mode:
+
+    /mode read    look only: list, read and search files
+    /mode edit    also create and change files            (the default)
+    /mode full    also run commands
+
+  The tools in each mode:
+
+    read  list_dir     list a folder
+          read_file    read a text file with line numbers, in parts of
+                       up to 400 lines
+          search       find a phrase in the files' text
+                       (case-insensitive)
+          find_files   find files by name, e.g. "*.rs" or "*config*"
+          file_info    size, type, last change, line count
+    edit  write_file   create a file, or replace a whole file
+          edit_file    replace one exact piece of text in a file
+    full  run_command  run a shell command in the workspace
+
+  The model is only told about the tools its mode allows, and a call to
+  any other tool is refused.
+
+  Everything happens inside the workspace. Every path the model gives
+  is resolved, symlinks and ".." included, and refused if it leads
+  outside. Nothing inside .git can be written (version-control data is
+  yours). Searches skip .git, target, node_modules, caches and
+  virtualenvs, files over 2 MB, and binary files.
+
+  There is no delete tool. In full mode the model can delete files with
+  a command, which you approve like any other.
+
+  Agent chats made with 0.5 were look-only; they open in read mode.
+  New agent chats start in edit mode.
+
+CHANGING FILES (edit and full modes)
+
+  When the model wants to change a file, a window shows the change as a
+  diff (the format git uses):
+
+    ╭ Make this change? ─────────────────────────────────────────────╮
+    │ Qwen wants to change a file: edit_file src/lib.rs (+1 -1)      │
+    │                                                                │
+    │ --- src/lib.rs                                                 │
+    │ +++ src/lib.rs                                                 │
+    │ @@ -1,3 +1,3 @@                                                │
+    │  pub fn add(a: i32, b: i32) -> i32 {                           │
+    │ -    a - b                                                     │
+    │ +    a + b                                                     │
+    │  }                                                             │
+    ╰──── y allow · a always (this chat) · n deny · Esc stop ────────╯
+
+  Lines starting with - go, lines starting with + come in; the others
+  are context. ↑ ↓ PgUp PgDn Home End scroll long diffs.
+
+  edit_file replaces one exact piece of text, which must appear exactly
+  once in the file. If it isn't found, or appears several times, the
+  model is told so and tries again, and you aren't asked at all. A new
+  file's diff starts with "--- /dev/null". Folders for new files are
+  made as needed.
+
+  The file is changed only if it is still exactly as it was when the
+  diff was shown. If you (or something else) changed it meanwhile,
+  nothing is written and the model is told to read it again.
+
+  Limits: text files only (UTF-8, no binary files), at most 2 MB.
+
+UNDO
+
+  Before changing a file, chat_killer saves a copy of the old version.
+
+    /changes        list the agent's changes in this chat
+    /undo           take back the newest change
+    /undo force     take it back even if the file changed again since
+
+  /undo restores the old version, or deletes the file if the agent
+  created it. The model is told, so it doesn't assume its change is
+  still there. Repeat /undo to go further back. Each chat remembers its
+  last 100 changes.
+
+  If the file changed after the agent wrote it (you edited it, or a
+  later command did), /undo refuses, because your later changes would
+  be lost. /undo force restores the old version anyway.
+
+  /undo covers write_file and edit_file only. Changes made by commands
+  can't be undone this way; use git for those. The copies are kept in
+  ~/.local/share/chat_killer/backups/ and deleted with the chat.
+
+RUNNING COMMANDS (full mode)
+
+  In full mode the model can run shell commands (sh -c) in the
+  workspace folder, e.g. to build, run tests or format code. Each
+  command is shown first:
+
+    ╭ Run this command? ─────────────────────────────────────────────╮
+    │ Qwen wants to run a command                                    │
+    │                                                                │
+    │ $ cargo test                                                   │
+    │                                                                │
+    │ in ~/projects/myapp · time limit 60s · sandboxed: no network,  │
+    │ only the workspace can be changed                              │
+    ╰──── y allow · a always (this chat) · n deny · Esc stop ────────╯
+
+  The model gets the output (stdout and stderr together, the start and
+  end of very long output, up to 8,000 characters) and the exit code.
+
+  * Time limit: 60 seconds unless the model asks for another (at most
+    600). The command is then killed, and the model told.
+  * Esc stops a running command at once (with everything it started)
+    and stops the agent. Quitting chat_killer-agent does the same.
+  * Commands can't read input: interactive programs see end-of-file.
+
+THE SANDBOX
+
+  By default commands run in a bubblewrap sandbox (the same tool
+  Flatpak uses). Inside it:
+
+    * the workspace is the only place that can be changed
+    * /usr, /etc and /opt can be read, not changed
+    * your home folder isn't there (so no SSH keys, browser data or
+      other projects), apart from your toolchains, read-only (below);
+      HOME is a private /tmp
+    * there is no network
+    * the command can't see or signal your other programs, or type
+      into your terminal
+
+  It needs the bubblewrap package:
+
+    sudo pacman -S bubblewrap
+
+  (the Arch package lists it as an optional dependency). Without it,
+  sandboxed commands can't run: the model is told, and chat_killer
+  tells you how to install it.
+
+  YOUR TOOLCHAINS. Many tools live in your home folder rather than in
+  /usr: rustup's cargo, nvm's node, pyenv's python, and so on. The
+  sandbox makes these available, read-only, at their usual places, and
+  sets PATH and their variables (CARGO_HOME, RUSTUP_HOME, NVM_DIR,
+  PYENV_ROOT, GOPATH, ...) as your shell would. Recognised:
+
+    rustup/cargo   ~/.cargo/bin, registry, git, config; ~/.rustup
+    Python         ~/.local/bin, ~/.local/lib (pip --user), ~/.pyenv
+    Node           ~/.nvm (its default version), ~/.volta, ~/.bun,
+                   ~/.deno
+    others         ~/go (bin, module cache), ~/.rbenv, ~/.ghcup,
+                   ~/.cabal/bin, ~/.dotnet, ~/.elan, ~/.juliaup,
+                   ~/.sdkman
+
+  Only those folders are mounted, never the rest of home: for example
+  ~/.cargo/credentials.toml (your crates.io token) stays out. They
+  can't be changed from inside, so commands can't install tools or
+  tamper with your toolchains. Builds still work: cargo, for one,
+  builds offline from the crates you've already downloaded.
+
+  The approval window lists the toolchains a command can use. To keep
+  even these out of the sandbox:
+
+    /sandbox tools off    only system-wide tools (pacman) are there
+    /sandbox tools on     your toolchains again (the default)
+
+  There is no network, so builds that need to download something fail.
+  Build once yourself (or run "cargo fetch", "npm install", ...) so the
+  dependencies are already on disk.
+
+    /sandbox            show whether it's on, and which toolchains
+                        commands can use
+    /sandbox off        run commands WITHOUT the sandbox, as you, with
+                        access to everything you can reach and the
+                        network. The approval window then says
+                        "NOT sandboxed", and the top bar "NO SANDBOX".
+    /sandbox on         back to the sandbox
+
+  Turn it off only for a project and model you trust, and read every
+  command before pressing y.
+
+INSTALLING
+
+  It comes as its own files, next to the normal ones:
+
+    chat_killer-agent-0.6.2-x86_64                  single file
+    chat_killer-agent-0.6.2-1-x86_64.pkg.tar.zst    Arch package
+
+  (and the same for aarch64). Install exactly like chat_killer
+  (section 3), e.g.
+
+    sudo pacman -U chat_killer-agent-0.6.2-1-x86_64.pkg.tar.zst
+
+  and start it with:  chat_killer-agent
+
+  The package installs into /usr/lib/chat_killer-agent/ and
+  /usr/bin/chat_killer-agent, so it never conflicts with chat_killer.
+  The single file unpacks into its own cache folder.
+
+BOTH PROGRAMS
+
+  chat_killer and chat_killer-agent share your settings, saved models,
+  nicknames and chats. Agent chats are marked with % in the sidebar and
+  top bar, next to # (normal) and & (multiplayer).
+
+    * In chat_killer-agent, agent chats work fully.
+    * In chat_killer, agent chats are shown, including their tool steps,
+      but can't be continued. Sending a message tells you to use
+      chat_killer-agent.
+    * Use the same version of both. Older versions (0.4.x) can't read
+      agent chats and skip them; the file is left untouched.
+
+STARTING AN AGENT CHAT
+
+  1. Load a model as usual (section 6).
+  2. Type  /agent <folder>  e.g.  /agent ~/projects/myapp
+  3. Ask something about the files.
+
+  /agent turns the current chat into an agent chat with that folder as
+  its workspace. A new chat first (Ctrl+N) keeps things tidy. You can't
+  use the whole filesystem (/) as a workspace.
+
+    /agent              show the workspace and settings
+    /agent <folder>     set (or change) the workspace
+    /agent off          make it a normal chat again
+    /mode read|edit|full   what the agent may do (see MODES)
+    /undo  /changes     take back / list file changes (see UNDO)
+    /sandbox on|off     run commands sandboxed (default) or not
+    /steps <1-100>      tool steps allowed per message (default 20)
+    /permissions ask    ask before every tool call, reading included
+    /permissions auto   let the read-only tools run without asking
+                        (default; changes and commands always ask)
+
+  An agent chat uses one model; it can't also be multiplayer.
+
+WHAT YOU SEE
+
+    08:07 < john> where is the config loaded?
+    08:07 <Qwen> → search(text="load_config")
+    08:07 -*- search: matches for "load_config" in 2 file(s):
+                     src/main.rs:41: let cfg = load_config(&path)?;
+                     src/config.rs:12: pub fn load_config(p: &Path) ...
+    08:07 <Qwen> → read_file(path="src/config.rs", start_line=1)
+    08:07 -*- read_file: src/config.rs - lines 1-200 of 240
+                     ...
+                     … +196 more lines
+    08:08 <Qwen> The config is loaded in src/config.rs by load_config,
+                 which ...
+
+  "→ name(...)" is a tool call; "-*-" lines are results. Only the first
+  4 lines of a result are shown; the model gets all of it, up to 8,000
+  characters per result. Longer results are cut, with a note telling
+  the model to ask for less.
+
+  The status bar shows "step 3/20" while the agent works, and "running
+  search" or "waiting for your approval" between steps. Esc stops the
+  agent at any point.
+
+  When the agent reaches its step limit, it stops and says so. Reply
+  (e.g. "continue") to let it carry on, or raise the limit with /steps.
+
+APPROVALS
+
+  File changes and commands ALWAYS ask first. Read-only tools run
+  without asking, unless you set /permissions ask. The window offers:
+
+    y / Enter   allow this once
+    a           always allow this tool in this chat
+    n           deny (the model is told, and carries on without it)
+    Esc         deny and stop the agent
+
+  "Always" answers are saved with the chat; /permissions auto clears
+  them. "Always" for write_file or edit_file means later changes of
+  that kind are made without a window, but still saved for /undo.
+  "Always" for run_command is only offered while the sandbox is on, and
+  /sandbox off cancels it: unsandboxed commands are asked every time.
+
+HOW TOOL CALLS WORK
+
+  The model calls a tool by writing
+
+    <tool_call>
+    {"name": "read_file", "arguments": {"path": "src/main.rs"}}
+    </tool_call>
+
+  the format used by Qwen, Hermes, and many models trained for tools.
+  chat_killer describes the tools to the model in its system prompt.
+
+  With the built-in engine, a GRAMMAR guards every tool call. Once the
+  model writes <tool_call>, it can only write valid JSON naming a real
+  tool, with correctly typed arguments, so even small models can't
+  produce a broken call. Before that point it writes freely, which is
+  how it can answer in plain text.
+
+  Results go back to the model inside <tool_response> tags. If a call
+  fails (a missing file, a path outside the workspace, a denied
+  approval), the model gets the error and can try something else.
+
+  With Ollama models there's no grammar (Ollama can't take one), so
+  they rely on their own training to write calls correctly.
+
+CHOOSING A MODEL FOR AGENT CHATS
+
+  * Use an instruction-tuned model trained for tool calling: Qwen 2.5
+    and 3 (and their successors), Llama 3.1 and later, Mistral and
+    Hermes models. 7-8B models handle simple look-ups; 14B and up do
+    much better at multi-step tasks.
+  * Give it a bigger context: file contents fill it fast. 16384 tokens
+    or more is recommended (F3 -> Context size). chat_killer suggests
+    this when you start an agent chat with a smaller context.
+  * Agent steps always get at least 1024 tokens to write in (4096 in
+    edit and full modes, where a call can hold a whole file), even if
+    Max tokens is set lower, so a tool call is never cut in half.
+
+TROUBLESHOOTING AGENT CHATS
+
+  The model never uses the tools and just guesses
+    Not all models are trained for tool calling. Try a model from the
+    list above. Asking directly also helps, e.g. "look at the files
+    and tell me...".
+
+  "invalid tool call: ..." lines
+    The model wrote a call that couldn't be used (this mainly happens
+    with Ollama models, which have no grammar). The model is told what
+    was wrong and usually corrects itself.
+
+  "old_text was not found" / "appears 3 times"
+    edit_file needs the exact text. The model is told and usually reads
+    the file again; small models may give up. Asking it to use
+    write_file for small files also works.
+
+  "commands can't run: the sandbox (bubblewrap) isn't installed"
+    sudo pacman -S bubblewrap. Or /sandbox off, if you accept running
+    commands unconfined.
+
+  A command fails in the sandbox but works in your terminal
+    It probably needs the network (download dependencies yourself
+    first, see THE SANDBOX), or something in your home folder that
+    isn't a recognised toolchain. Install the tool system-wide, or use
+    /sandbox off. "Read-only file system" means it tried to change a
+    toolchain or a file outside the workspace.
+
+  "bwrap: setting up uid map: Permission denied" (or similar)
+    Your system doesn't allow unprivileged user namespaces, which
+    bubblewrap needs (on Arch they're allowed by default). Check
+    sysctl kernel.unprivileged_userns_clone, or use /sandbox off.
+
+  "the conversation (...) does not fit in the context window"
+    Tool results took up the context. Raise Context size (F3), or start
+    a new agent chat for a new task.
+
+  chat_killer-agent --selftest <model.gguf>
+    Besides the usual check (section 3), this forces one tool call
+    through the grammar and checks that it parses. It's a quick test
+    that the tool machinery works with your model's vocabulary.
+
+  For testing only: with the environment variable
+  CHAT_KILLER_AGENT_FORCE_TOOLS=1 set, every step is forced to be a tool
+  call. It's useful for trying the loop and approvals with a model that
+  doesn't call tools itself. Don't use it for real work.
+
+================================================================================
+                               end of manual
+================================================================================
