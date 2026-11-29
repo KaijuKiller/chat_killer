@@ -100,6 +100,10 @@ pub struct GenOpts {
     pub stop: Vec<String>,
     /// Show special tokens (e.g. <tool_call>) as text instead of hiding them.
     pub special: bool,
+    /// Show every token as generated: no thinking or format tokens hidden,
+    /// no end-of-turn markers (for a forced tool call; a lazy one counts as
+    /// raw from its trigger on).
+    pub raw: bool,
 }
 
 #[allow(clippy::large_enum_variant)] // one command per reply; size is irrelevant
@@ -763,6 +767,14 @@ impl TurnEnd {
         self.held.drain(..self.held.len() - keep).collect()
     }
 
+    /// Add text that must be shown as it is (inside a tool call): whatever
+    /// was held back comes first.
+    fn pass(&mut self, s: &str) -> String {
+        let mut out = std::mem::take(&mut self.held);
+        out.push_str(s);
+        out
+    }
+
     /// The rest, once the reply is over.
     fn finish(&mut self) -> String {
         std::mem::take(&mut self.held)
@@ -997,10 +1009,16 @@ fn generate(
                 "llama.cpp failed while choosing the next token".into()
             });
         };
-        if vocab.is_eog(token) || stop_tokens.contains(&token) {
+        // Inside a tool call every token belongs to the call: end-of-turn
+        // markers don't end it, and nothing is hidden there.
+        let in_call =
+            opts.raw || (has_grammar && opts.trigger.as_deref().is_some_and(|t| reply.contains(t)));
+        if vocab.is_eog(token) || (!in_call && stop_tokens.contains(&token)) {
             break;
         }
-        let hidden = if think_start.contains(&token) {
+        let hidden = if in_call {
+            false
+        } else if think_start.contains(&token) {
             thinking = true;
             true
         } else if thinking && think_ends.contains(&token) {
@@ -1019,7 +1037,11 @@ fn generate(
         } else if let Some(s) = text.push(&piece) {
             // If the model writes its end-of-turn marker as text, the reply
             // ends there and the marker is not shown.
-            let shown = turn_end.push(&s);
+            let shown = if in_call {
+                turn_end.pass(&s)
+            } else {
+                turn_end.push(&s)
+            };
             if !shown.is_empty() {
                 reply.push_str(&shown);
                 if ev
@@ -1223,6 +1245,39 @@ mod tests {
         }
         println!("shown: {reply:?}");
         assert_eq!(reply.trim(), "Paris is the capital");
+        // A raw reply (a tool call) shows everything, past the end marker too.
+        let opts = GenOpts {
+            grammar: Some(grammar.into()),
+            raw: true,
+            ..GenOpts::default()
+        };
+        let msgs = vec![ChatMsg {
+            role: "user",
+            content: "again".into(),
+        }];
+        let params = ModelParams {
+            max_tokens: 60,
+            ctx_size: 2048,
+            seed: 7,
+            ..Default::default()
+        };
+        engine.generate(1, 10, msgs, params, Arc::new(AtomicBool::new(false)), opts);
+        let mut raw = String::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                BackendEvent::Token { text, .. } => raw.push_str(&text),
+                BackendEvent::GenDone { error, .. } => {
+                    assert!(error.is_none(), "generation failed: {error:?}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        println!("raw: {raw:?}");
+        assert!(
+            raw.contains("hidden plan") && raw.contains("never shown"),
+            "{raw:?}"
+        );
         engine.shutdown();
     }
 

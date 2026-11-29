@@ -3129,6 +3129,7 @@ fn agent_opts(speaker: &ModelSource, mode: crate::session::AgentMode) -> GenOpts
         trigger: (!force).then(|| TOOL_OPEN.to_string()),
         stop: vec![TOOL_CLOSE.to_string()],
         special: true,
+        raw: force,
     }
 }
 
