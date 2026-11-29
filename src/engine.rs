@@ -22,6 +22,7 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
+use llama_cpp_2::vocab::LlamaVocab;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::Read;
@@ -592,23 +593,193 @@ fn serve(
     }
 }
 
-fn format_prompt(model: &LlamaModel, msgs: &[ChatMsg]) -> Result<String, String> {
+/// A formatted prompt, and the strings that end the model's turn if it writes
+/// them as text (they are cut from the reply and never shown).
+#[derive(Default)]
+struct Prompt {
+    text: String,
+    turn_end: Vec<String>,
+    /// The token that opens the model's thinking, and those that close it.
+    think_start: String,
+    think_ends: Vec<String>,
+    /// Structural tokens of the format (message headers), never shown.
+    structural: Vec<String>,
+}
+
+/// Format the conversation with the model's own chat template.
+///
+/// The template is run by llama.cpp's Jinja engine first, so any model gets
+/// its real format. If that fails, llama.cpp's built-in template patterns are
+/// tried, and finally ChatML.
+fn format_prompt(model: &LlamaModel, msgs: &[ChatMsg]) -> Result<Prompt, String> {
+    let pairs: Vec<(&str, &str)> = msgs.iter().map(|m| (m.role, m.content.as_str())).collect();
+    if let Ok(chat) = model.apply_chat_template_jinja(&pairs, true) {
+        let mut stops = chat.stops;
+        if let Some(end) = jinja_turn_end(model) {
+            stops.push(end);
+        }
+        return Ok(Prompt {
+            text: chat.prompt,
+            turn_end: clean_stops(stops),
+            think_start: chat.thinking_start,
+            think_ends: chat.thinking_ends,
+            structural: chat.preserved,
+        });
+    }
     let chat = msgs
         .iter()
         .map(|m| LlamaChatMessage::new(m.role.to_string(), m.content.replace('\0', "")))
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
     let chatml = || LlamaChatTemplate::new("chatml").map_err(|e| e.to_string());
-    let tmpl = match model.chat_template(None) {
-        Ok(t) => t,
-        Err(_) => chatml()?,
-    };
-    match model.apply_chat_template(&tmpl, &chat, true) {
-        Ok(s) => Ok(s),
-        // Templates llama.cpp doesn't recognise fall back to ChatML.
-        Err(_) => model
-            .apply_chat_template(&chatml()?, &chat, true)
-            .map_err(|e| format!("could not format the conversation: {e}")),
+    let chatml_stops = || clean_stops(vec!["<|im_end|>".into(), "<|im_start|>".into()]);
+    if let Ok(tmpl) = model.chat_template(None)
+        && let Ok(text) = model.apply_chat_template(&tmpl, &chat, true)
+    {
+        let turn_end = if text.contains("<|im_start|>") {
+            chatml_stops()
+        } else {
+            Vec::new()
+        };
+        return Ok(Prompt {
+            text,
+            turn_end,
+            ..Prompt::default()
+        });
+    }
+    // Templates llama.cpp doesn't recognise fall back to ChatML.
+    let text = model
+        .apply_chat_template(&chatml()?, &chat, true)
+        .map_err(|e| format!("could not format the conversation: {e}"))?;
+    Ok(Prompt {
+        text,
+        turn_end: chatml_stops(),
+        ..Prompt::default()
+    })
+}
+
+/// The text the template puts after an assistant reply (its end-of-turn
+/// marker, e.g. "<|im_end|>"), found by formatting a dummy reply.
+fn jinja_turn_end(model: &LlamaModel) -> Option<String> {
+    const MARK: &str = "CKREPLYMARK7392";
+    let text = model
+        .apply_chat_template_jinja(&[("user", "hi"), ("assistant", MARK)], false)
+        .ok()?
+        .prompt;
+    let after = &text[text.rfind(MARK)? + MARK.len()..];
+    Some(after.trim().to_string())
+}
+
+/// Keep only stop strings that can't appear in normal text: markers like
+/// "<|end|>" or "[/INST]", not plain words or whitespace.
+fn clean_stops(stops: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for st in stops {
+        let t = st.trim();
+        if t.chars().count() >= 3
+            && t.contains(['<', '>', '[', ']', '|'])
+            && !out.iter().any(|o| o == t)
+        {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// The tokens that end the model's turn: each end-of-turn marker that is
+/// one token, or, for a marker made of several special tokens (Inkling's
+/// `<|end_message|><|content_model_end_sampling|>`), its last one, because
+/// the earlier ones also close blocks inside a reply.
+fn marker_tokens(model: &LlamaModel, markers: &[String]) -> Vec<LlamaToken> {
+    let vocab = model.vocab();
+    markers
+        .iter()
+        .filter_map(
+            |m| match vocab.tokenize(m.as_bytes(), false, true).as_slice() {
+                [t] => Some(*t),
+                [.., last] if is_control(&vocab, *last) => Some(*last),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+/// A special token: shown only when special tokens are rendered.
+fn is_control(vocab: &LlamaVocab<'_>, t: LlamaToken) -> bool {
+    vocab.token_to_piece(t, false, None).is_empty()
+        && !vocab.token_to_piece(t, true, None).is_empty()
+}
+
+/// The tokens of these markers that are one token each.
+fn single_tokens(model: &LlamaModel, markers: &[String]) -> Vec<LlamaToken> {
+    let vocab = model.vocab();
+    markers
+        .iter()
+        .filter(|m| !m.is_empty())
+        .filter_map(
+            |m| match vocab.tokenize(m.as_bytes(), false, true).as_slice() {
+                [t] => Some(*t),
+                _ => None,
+            },
+        )
+        .collect()
+}
+
+/// Streams reply text through, cutting it at the first end-of-turn marker.
+/// Text that might be the start of a marker is held back until it's clear.
+#[derive(Default)]
+struct TurnEnd {
+    stops: Vec<String>,
+    held: String,
+    ended: bool,
+}
+
+impl TurnEnd {
+    fn new(stops: Vec<String>) -> Self {
+        Self {
+            stops,
+            ..Self::default()
+        }
+    }
+
+    /// Add text; returns what can be shown now. After a marker, `ended` is set
+    /// and nothing more is shown.
+    fn push(&mut self, s: &str) -> String {
+        if self.ended {
+            return String::new();
+        }
+        self.held.push_str(s);
+        if let Some(cut) = self
+            .stops
+            .iter()
+            .filter_map(|st| self.held.find(st.as_str()))
+            .min()
+        {
+            self.held.truncate(cut);
+            self.ended = true;
+            return std::mem::take(&mut self.held);
+        }
+        let keep = self.prefix_len();
+        self.held.drain(..self.held.len() - keep).collect()
+    }
+
+    /// The rest, once the reply is over.
+    fn finish(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+
+    /// How much of the end of the held text could be the start of a marker.
+    fn prefix_len(&self) -> usize {
+        let mut best = 0;
+        for st in &self.stops {
+            for (i, _) in self.held.char_indices() {
+                let tail = &self.held[i..];
+                if tail.len() > best && tail.len() < st.len() && st.starts_with(tail) {
+                    best = tail.len();
+                }
+            }
+        }
+        best
     }
 }
 
@@ -720,7 +891,21 @@ fn generate(
 ) -> Result<(), String> {
     let vocab = model.vocab();
     let prompt = format_prompt(model, messages)?;
-    let tokens = vocab.tokenize(prompt.as_bytes(), true, true);
+    // A marker that is one special token stops at that token (control tokens
+    // are not shown as text, so the text check alone would miss them).
+    let stop_tokens = marker_tokens(model, &prompt.turn_end);
+    // Thinking is not shown (the status bar says "thinking" meanwhile), nor
+    // are the format's structural tokens such as message headers.
+    let think_start = single_tokens(model, std::slice::from_ref(&prompt.think_start));
+    let think_ends = single_tokens(model, &prompt.think_ends);
+    let structural = single_tokens(model, &prompt.structural);
+    let mut thinking = !prompt.think_start.is_empty()
+        && prompt
+            .text
+            .trim_end()
+            .ends_with(prompt.think_start.as_str());
+    let mut turn_end = TurnEnd::new(prompt.turn_end);
+    let tokens = vocab.tokenize(prompt.text.as_bytes(), true, true);
     if tokens.is_empty() {
         return Err("the prompt is empty".into());
     }
@@ -812,16 +997,42 @@ fn generate(
                 "llama.cpp failed while choosing the next token".into()
             });
         };
-        if vocab.is_eog(token) {
+        if vocab.is_eog(token) || stop_tokens.contains(&token) {
             break;
         }
-        let piece = vocab.token_to_piece(token, opts.special, None);
-        if let Some(s) = text.push(&piece) {
-            reply.push_str(&s);
-            if ev.send(BackendEvent::Token { gen_id, text: s }).is_err() {
-                return Ok(());
+        let hidden = if think_start.contains(&token) {
+            thinking = true;
+            true
+        } else if thinking && think_ends.contains(&token) {
+            thinking = false;
+            true
+        } else {
+            thinking || structural.contains(&token)
+        };
+        let piece = if hidden {
+            Vec::new()
+        } else {
+            vocab.token_to_piece(token, opts.special, None)
+        };
+        if hidden {
+            // nothing to show
+        } else if let Some(s) = text.push(&piece) {
+            // If the model writes its end-of-turn marker as text, the reply
+            // ends there and the marker is not shown.
+            let shown = turn_end.push(&s);
+            if !shown.is_empty() {
+                reply.push_str(&shown);
+                if ev
+                    .send(BackendEvent::Token {
+                        gen_id,
+                        text: shown,
+                    })
+                    .is_err()
+                {
+                    return Ok(());
+                }
             }
-            if opts.stop.iter().any(|st| reply.contains(st.as_str())) {
+            if turn_end.ended || opts.stop.iter().any(|st| reply.contains(st.as_str())) {
                 break;
             }
         }
@@ -838,8 +1049,15 @@ fn generate(
         logits_idx = 0;
         produced += 1;
     }
-    if let Some(rest) = text.push(&[]) {
-        let _ = ev.send(BackendEvent::Token { gen_id, text: rest });
+    if !turn_end.ended {
+        let mut rest = text
+            .push(&[])
+            .map(|r| turn_end.push(&r))
+            .unwrap_or_default();
+        rest.push_str(&turn_end.finish());
+        if !rest.is_empty() {
+            let _ = ev.send(BackendEvent::Token { gen_id, text: rest });
+        }
     }
     Ok(())
 }
@@ -847,6 +1065,179 @@ fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_end_markers_are_cut() {
+        // The marker arrives in pieces; nothing of it is shown.
+        let mut t = TurnEnd::new(vec!["<|im_end|>".into()]);
+        let mut shown = String::new();
+        for piece in [
+            "Paris is",
+            " the capital.",
+            "<|",
+            "im",
+            "_end",
+            "|>",
+            "\n<|im_start|>user",
+        ] {
+            shown += &t.push(piece);
+        }
+        assert!(t.ended);
+        assert_eq!(shown, "Paris is the capital.");
+        // Text that only looks like the start of a marker is shown in the end.
+        let mut t = TurnEnd::new(vec!["<|im_end|>".into()]);
+        let mut shown = t.push("a <|");
+        assert_eq!(shown, "a ");
+        shown += &t.push("b");
+        assert_eq!(shown, "a <|b");
+        shown += &t.push(" <|im");
+        shown += &t.finish();
+        assert_eq!(shown, "a <|b <|im");
+        assert!(!t.ended);
+        // No markers: everything passes straight through.
+        let mut t = TurnEnd::new(Vec::new());
+        assert_eq!(t.push("<|im_end|>"), "<|im_end|>");
+        // Multi-byte text right before a marker.
+        let mut t = TurnEnd::new(vec!["<|end|>".into()]);
+        assert_eq!(t.push("héllo wörld<|en"), "héllo wörld");
+        assert_eq!(t.push("d|>more"), "");
+        assert!(t.ended);
+    }
+
+    /// The model's own template is used, BOS is not doubled, and its
+    /// end-of-turn marker is found:
+    ///   CHAT_KILLER_TEST_TEMPLATE_MODEL=/path/model.gguf cargo test -- --ignored template --nocapture
+    #[test]
+    #[ignore]
+    fn template_from_model() {
+        let path = PathBuf::from(
+            std::env::var("CHAT_KILLER_TEST_TEMPLATE_MODEL")
+                .expect("set CHAT_KILLER_TEST_TEMPLATE_MODEL"),
+        );
+        let backend = backend().unwrap();
+        let mp = llama_cpp_2::model::params::LlamaModelParams::default().with_n_gpu_layers(0);
+        let model = LlamaModel::load_from_file(backend, &path, &mp).unwrap();
+        let msgs = [
+            ChatMsg {
+                role: "system",
+                content: "Be brief.".into(),
+            },
+            ChatMsg {
+                role: "user",
+                content: "hello, can you tell me your name?".into(),
+            },
+        ];
+        let p = format_prompt(&model, &msgs).unwrap();
+        println!("prompt: {:?}\nturn end: {:?}", p.text, p.turn_end);
+        let tokens = model.vocab().tokenize(p.text.as_bytes(), true, true);
+        let bos = model.vocab().bos();
+        assert!(tokens.len() < 2 || tokens[1] != bos, "BOS doubled");
+        if let Ok(expect) = std::env::var("CHAT_KILLER_TEST_TEMPLATE_EXPECT") {
+            assert!(p.text.contains(&expect), "prompt lacks {expect:?}");
+        }
+        if let Ok(end) = std::env::var("CHAT_KILLER_TEST_TEMPLATE_END") {
+            assert!(
+                p.turn_end.contains(&end),
+                "turn end {:?} lacks {end:?}",
+                p.turn_end
+            );
+        }
+        let vocab = model.vocab();
+        let stops = marker_tokens(&model, &p.turn_end);
+        let names: Vec<String> = stops
+            .iter()
+            .map(|t| String::from_utf8_lossy(&vocab.token_to_piece(*t, true, None)).into_owned())
+            .collect();
+        println!(
+            "stop tokens: {names:?}\nthinking: {:?} .. {:?}\nstructural: {:?}",
+            p.think_start, p.think_ends, p.structural
+        );
+        if let Ok(want) = std::env::var("CHAT_KILLER_TEST_TEMPLATE_TOKEN") {
+            assert_eq!(names, std::slice::from_ref(&want), "stop token");
+            assert!(!vocab.is_eog(stops[0]), "test model should not mark it EOG");
+        }
+        if let Ok(want) = std::env::var("CHAT_KILLER_TEST_TEMPLATE_THINK") {
+            assert_eq!(p.think_start, want);
+            assert_eq!(
+                single_tokens(&model, &p.think_ends).len(),
+                p.think_ends.len()
+            );
+        }
+    }
+
+    /// A whole Inkling-style reply, forced by a grammar, shows only its answer:
+    /// no thinking, no structural tokens, nothing after the end token.
+    ///   CHAT_KILLER_TEST_INKLING_MODEL=<Inkling-format model> cargo test -- --ignored inkling_reply
+    #[test]
+    #[ignore]
+    fn inkling_reply_shows_only_the_answer() {
+        use std::time::Duration;
+        let path = PathBuf::from(
+            std::env::var("CHAT_KILLER_TEST_INKLING_MODEL")
+                .expect("set CHAT_KILLER_TEST_INKLING_MODEL"),
+        );
+        let (tx, rx) = mpsc::channel();
+        let mut engine = Engine::start(tx);
+        let auto = Placement {
+            pref: DevicePref::Auto,
+            single_gpu: false,
+        };
+        let params = ModelParams {
+            max_tokens: 200,
+            ctx_size: 2048,
+            seed: 7,
+            ..Default::default()
+        };
+        engine.load(1, 1, path, params.clone(), auto);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                BackendEvent::Devices(_) => {}
+                BackendEvent::LoadReady { load_id: 1, .. } => break,
+                other => panic!("load failed: {other:?}"),
+            }
+        }
+        let grammar = concat!(
+            "root ::= <|message_model|> <|content_thinking|> \" hidden plan\" <|end_message|> ",
+            "<|message_model|> <|content_text|> \" Paris is the capital\" <|end_message|> ",
+            "<|content_model_end_sampling|> \" never shown\" [a-z ]*\n",
+        );
+        let opts = GenOpts {
+            grammar: Some(grammar.into()),
+            ..GenOpts::default()
+        };
+        let msgs = vec![ChatMsg {
+            role: "user",
+            content: "what is the capital of France?".into(),
+        }];
+        engine.generate(1, 9, msgs, params, Arc::new(AtomicBool::new(false)), opts);
+        let mut reply = String::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                BackendEvent::Token { text, .. } => reply.push_str(&text),
+                BackendEvent::GenDone { error, .. } => {
+                    assert!(error.is_none(), "generation failed: {error:?}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        println!("shown: {reply:?}");
+        assert_eq!(reply.trim(), "Paris is the capital");
+        engine.shutdown();
+    }
+
+    #[test]
+    fn stop_cleaning() {
+        let got = clean_stops(vec![
+            "<|im_end|>".into(),
+            " <|im_end|>\n".into(),
+            "\n".into(),
+            "end".into(),
+            "[/INST]".into(),
+            "".into(),
+        ]);
+        assert_eq!(got, ["<|im_end|>", "[/INST]"]);
+    }
 
     /// End-to-end check with a real GGUF file:
     ///   CHAT_KILLER_TEST_MODEL=/path/model.gguf cargo test -- --ignored engine

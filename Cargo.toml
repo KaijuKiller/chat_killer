@@ -1,6 +1,6 @@
 [package]
 name = "chat_killer"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 description = "IRC-style terminal chat client for local LLMs, with a built-in llama.cpp engine and Ollama support"
 license = "MIT"

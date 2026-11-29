@@ -1,6 +1,6 @@
 [package]
 name = "chat_killer_launcher"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 description = "Single-file launcher for chat_killer: unpacks the bundled app once, then runs it"
 license = "MIT"
