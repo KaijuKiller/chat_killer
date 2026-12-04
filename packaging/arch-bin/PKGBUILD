@@ -20,8 +20,8 @@ optdepends=(
 options=('!strip' '!debug')
 source_x86_64=("chat_killer-$pkgver-x86_64-files.tar.gz::$url/releases/download/v$pkgver/chat_killer-$pkgver-x86_64-files.tar.gz")
 source_aarch64=("chat_killer-$pkgver-aarch64-files.tar.gz::$url/releases/download/v$pkgver/chat_killer-$pkgver-aarch64-files.tar.gz")
-sha256sums_x86_64=('6a2cc537ba2fc3ec1db1ee5fba3792026586ad0e9c931ce3d043a5f2f5ec8840')
-sha256sums_aarch64=('46d5ae67bd319a3170ed22abb4af2ab4c4b8ad2fb2759ca5cb0d49c4818fb4b5')
+sha256sums_x86_64=('8e7c197bed1150d34aec6e020260ce50cbe500b25c4af2cbde047240be9f8698')
+sha256sums_aarch64=('8df05d1983c97a2f236a1eb2c2fa56beb2c889da0c95168ec1415ef736e3dd42')
 
 package() {
   cd "chat_killer-$pkgver-$CARCH"
