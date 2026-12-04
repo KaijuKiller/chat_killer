@@ -1,10 +1,15 @@
 # Contributing
 
-Thanks for your interest! Bug reports, ideas and pull requests are all welcome.
+Thanks for your interest! Bug reports and ideas are welcome: please
+[open an issue](https://github.com/KaijuKiller/chat_killer/issues/new/choose).
 
-chat_killer is written by Claude (Anthropic's AI model) with KaijuKiller, who directs and tests
-it; see "How this was made" in the [README](README.md). Human contributions are just as
-welcome. Please test what you change, and say in a pull request how you tested it.
+Pull requests are limited to the project's collaborators for now. chat_killer is written by
+Claude (Anthropic's AI model) and directed and tested by KaijuKiller (see "How this was made"
+in the [README](README.md)), and changes go through that process. If you have a fix in mind,
+describe it in an issue; a patch or a link to your fork's branch in the issue is welcome too.
+
+The rest of this page explains how to build and test chat_killer, for your own use, for
+checking a fix, and for the project's collaborators.
 
 ## Reporting a bug
 
