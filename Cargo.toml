@@ -2,6 +2,8 @@
 name = "chat_killer"
 version = "0.6.3"
 edition = "2024"
+rust-version = "1.88"
+authors = ["KaijuKiller", "Claude (Anthropic)"]
 description = "IRC-style terminal chat client for local LLMs, with a built-in llama.cpp engine and Ollama support"
 license = "MIT"
 repository = "https://github.com/KaijuKiller/chat_killer"

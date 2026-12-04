@@ -3300,6 +3300,344 @@ fn strip_own_name(content: &mut String, name: &str) {
 mod tests {
     use super::*;
 
+    // ---------------------------------------------------------- README screenshots
+    //
+    // Draws the real interface (the same ui::draw as in a terminal) with an
+    // example conversation and writes it as HTML pages, which
+    // packaging/screenshots.py turns into the README's PNG images:
+    //   CK_SCREEN_DIR=<dir> cargo test --release -- --ignored readme_screens
+    //   CK_SCREEN_DIR=<dir> cargo test --release --features agent -- --ignored readme_screens
+
+    /// xterm's 256-colour palette.
+    fn xterm(i: u8) -> (u8, u8, u8) {
+        const BASE: [(u8, u8, u8); 16] = [
+            (0, 0, 0),
+            (205, 0, 0),
+            (0, 205, 0),
+            (205, 205, 0),
+            (0, 0, 238),
+            (205, 0, 205),
+            (0, 205, 205),
+            (229, 229, 229),
+            (127, 127, 127),
+            (255, 0, 0),
+            (0, 255, 0),
+            (255, 255, 0),
+            (92, 92, 255),
+            (255, 0, 255),
+            (0, 255, 255),
+            (255, 255, 255),
+        ];
+        match i {
+            0..=15 => BASE[i as usize],
+            16..=231 => {
+                let n = i - 16;
+                let c = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
+                (c(n / 36), c((n / 6) % 6), c(n % 6))
+            }
+            _ => {
+                let v = 8 + (i - 232) * 10;
+                (v, v, v)
+            }
+        }
+    }
+
+    fn css(c: ratatui::style::Color, default: &str) -> String {
+        use ratatui::style::Color as C;
+        let idx = match c {
+            C::Reset => return default.to_string(),
+            C::Rgb(r, g, b) => return format!("#{r:02x}{g:02x}{b:02x}"),
+            C::Indexed(i) => i,
+            C::Black => 0,
+            C::Red => 1,
+            C::Green => 2,
+            C::Yellow => 3,
+            C::Blue => 4,
+            C::Magenta => 5,
+            C::Cyan => 6,
+            C::Gray => 7,
+            C::DarkGray => 8,
+            C::LightRed => 9,
+            C::LightGreen => 10,
+            C::LightYellow => 11,
+            C::LightBlue => 12,
+            C::LightMagenta => 13,
+            C::LightCyan => 14,
+            C::White => 15,
+        };
+        let (r, g, b) = xterm(idx);
+        format!("#{r:02x}{g:02x}{b:02x}")
+    }
+
+    /// One rendered screen as an HTML <pre>, cell by cell with its colours.
+    fn screen_html(app: &mut App, w: u16, h: u16) -> String {
+        use ratatui::style::Modifier;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let esc = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+        };
+        let mut out = String::from("<pre class=\"term\">");
+        for y in 0..buf.area.height {
+            let mut x = 0;
+            while x < buf.area.width {
+                let cell = &buf[(x, y)];
+                let (mut fg, mut bg) = (css(cell.fg, "#d0d0d0"), css(cell.bg, "#000000"));
+                if cell.modifier.contains(Modifier::REVERSED) {
+                    std::mem::swap(&mut fg, &mut bg);
+                }
+                let bold = cell.modifier.contains(Modifier::BOLD);
+                // join neighbours with the same style into one span
+                let mut text = String::new();
+                while x < buf.area.width {
+                    let c = &buf[(x, y)];
+                    let (mut f2, mut b2) = (css(c.fg, "#d0d0d0"), css(c.bg, "#000000"));
+                    if c.modifier.contains(Modifier::REVERSED) {
+                        std::mem::swap(&mut f2, &mut b2);
+                    }
+                    if f2 != fg || b2 != bg || c.modifier.contains(Modifier::BOLD) != bold {
+                        break;
+                    }
+                    let sym = c.symbol();
+                    text.push_str(if sym.is_empty() { " " } else { sym });
+                    x += 1;
+                }
+                out.push_str(&format!(
+                    "<span style=\"color:{fg};background:{bg}{}\">{}</span>",
+                    if bold { ";font-weight:700" } else { "" },
+                    esc(&text)
+                ));
+            }
+            out.push('\n');
+        }
+        out.push_str("</pre>");
+        out
+    }
+
+    fn page(title: &str, body: &str) -> String {
+        format!(
+            "<!doctype html><meta charset=\"utf-8\"><title>{title}</title><style>\
+             html,body{{margin:0;background:#000}}\
+             .term{{margin:0;padding:10px 12px;font:15px/1.3 'JetBrains Mono','DejaVu Sans Mono',monospace;font-variant-ligatures:none;font-feature-settings:\"liga\" 0,\"calt\" 0;color:#d0d0d0;background:#000;display:inline-block}}\
+             .grid{{display:grid;grid-template-columns:repeat(3,auto);gap:14px;padding:14px;background:#111;width:max-content}}\
+             .grid .term{{font-size:12px;padding:6px 8px}}\
+             .label{{font:600 13px 'DejaVu Sans',sans-serif;color:#bbb;margin:0 0 5px 2px}}\
+             </style>{body}"
+        )
+    }
+
+    /// An App with saved models, a "loaded" model and example sessions.
+    fn demo_app(root: &std::path::Path) -> (App, ModelSource) {
+        use crate::backend::Slot;
+        let _ = std::fs::remove_dir_all(root);
+        let paths = Paths {
+            config: root.join("config.json"),
+            sessions: root.join("sessions"),
+            logs: root.join("logs"),
+            engine_log: root.join("engine.log"),
+            ollama_log: root.join("ollama.log"),
+            root: root.to_path_buf(),
+        };
+        std::fs::create_dir_all(&paths.sessions).unwrap();
+        let mut app = App::new(paths);
+        app.cfg.server.nick = "kaiju".into();
+        let model = |file: &str, nick: &str, ctx: i64| {
+            let src = ModelSource::Gguf(format!("/models/{file}").into());
+            let params = ModelParams {
+                nickname: nick.into(),
+                ctx_size: ctx,
+                ..ModelParams::default()
+            };
+            (
+                src.key(),
+                SavedModel {
+                    source: src,
+                    params,
+                    last_used: 1,
+                },
+            )
+        };
+        for (k, m) in [
+            model("Inkling-2-Mini-Q8_0.gguf", "Inkling", 32768),
+            model("Qwen3-8B-Q4_K_M.gguf", "Qwen", 16384),
+            model("gemma-4-12b-it-Q4_K_M.gguf", "Gemma", 8192),
+        ] {
+            app.cfg.models.insert(k, m);
+        }
+        let inkling = ModelSource::Gguf("/models/Inkling-2-Mini-Q8_0.gguf".into());
+        app.cfg.models.insert(
+            "ollama:llama3.1:8b".into(),
+            SavedModel {
+                source: ModelSource::Ollama("llama3.1:8b".into()),
+                params: ModelParams::default(),
+                last_used: 0,
+            },
+        );
+        app.backend.slots.push(Slot::demo(
+            1,
+            inkling.clone(),
+            "GPU: NVIDIA GeForce RTX 2080 Ti",
+        ));
+        (app, inkling)
+    }
+
+    /// A few minutes ago (`min` = 0 is the earliest), so the message times
+    /// agree with the clock in the status bar.
+    fn at(min: u64) -> u64 {
+        now_secs() / 60 * 60 - (4 - min.min(4)) * 60
+    }
+
+    fn msg(role: Role, text: &str, nick: Option<&str>, min: u64) -> Message {
+        let mut m = Message::new(role, text, nick.map(str::to_string));
+        m.ts = at(min);
+        m
+    }
+
+    fn chat_session(model_nick: &str) -> Session {
+        let mut s = Session::new("main");
+        s.created = at(0);
+        s.push(msg(Role::Notice, "Inkling [gguf] is ready on GPU: NVIDIA GeForce RTX 2080 Ti (2.4s) — ctx 32768, temp 0.8, top-p 0.95. Say something!", None, 0));
+        s.push(msg(
+            Role::User,
+            "hey! how do I reverse the words in a sentence in rust?",
+            Some("kaiju"),
+            1,
+        ));
+        s.push(msg(
+            Role::Assistant,
+            "Split on whitespace, reverse the iterator, and join the words back up:\n\n```rust\nfn reverse_words(s: &str) -> String {\n    s.split_whitespace().rev().collect::<Vec<_>>().join(\" \")\n}\n```\n\n`split_whitespace` also skips repeated spaces, so \"a  b\" becomes \"b a\".",
+            Some(model_nick),
+            1,
+        ));
+        s.push(msg(
+            Role::User,
+            "nice, and without allocating a Vec?",
+            Some("kaiju"),
+            2,
+        ));
+        s.push(msg(
+            Role::Assistant,
+            "Fold straight into one String:\n\n```rust\ns.split_whitespace().rev().fold(String::new(), |mut out, w| {\n    if !out.is_empty() { out.push(' '); }\n    out.push_str(w);\n    out\n})\n```",
+            Some(model_nick),
+            2,
+        ));
+        s
+    }
+
+    #[test]
+    #[ignore]
+    fn readme_screens() {
+        let Ok(dir) = std::env::var("CK_SCREEN_DIR") else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("ck-readme-{}", std::process::id()));
+        let (mut app, inkling) = demo_app(&root);
+        let mut main = chat_session("Inkling");
+        main.messages
+            .iter_mut()
+            .filter(|m| m.role == Role::Assistant)
+            .for_each(|m| m.model = Some(inkling.key()));
+        let mut research = Session::new("research");
+        research.created = at(0) - 86400;
+        research.push(msg(Role::User, "summarise this paper", Some("kaiju"), 0));
+        let mut party = Session::new("debate");
+        party.members = vec![
+            inkling.clone(),
+            ModelSource::Gguf("/models/Qwen3-8B-Q4_K_M.gguf".into()),
+        ];
+        let mut agent = Session::new("myapp");
+        agent.agent = Some(crate::session::AgentSettings::new(
+            "/home/kaiju/projects/myapp".into(),
+        ));
+
+        #[cfg(not(feature = "agent"))]
+        {
+            app.sessions = vec![main, research, party, agent];
+            app.current = 0;
+            app.sidebar_sel = 0;
+            std::fs::write(
+                format!("{dir}/chat.html"),
+                page("chat_killer", &screen_html(&mut app, 112, 28)),
+            )
+            .unwrap();
+
+            // every theme, same screen, smaller
+            let mut grid = String::from("<div class=\"grid\">");
+            for name in crate::theme::NAMES {
+                crate::theme::set(name);
+                app.chat_layout = (String::new(), 0);
+                grid.push_str(&format!(
+                    "<div><div class=\"label\">{name}</div>{}</div>",
+                    screen_html(&mut app, 86, 20)
+                ));
+            }
+            grid.push_str("</div>");
+            crate::theme::set("crimson");
+            std::fs::write(format!("{dir}/themes.html"), page("themes", &grid)).unwrap();
+        }
+
+        #[cfg(feature = "agent")]
+        {
+            // A real agent chat in a real workspace: the diff is made by
+            // agent::prepare_change, exactly as for a model's edit_file call.
+            let ws = root.join("projects/myapp");
+            std::fs::create_dir_all(ws.join("src")).unwrap();
+            std::fs::write(
+                ws.join("src/main.rs"),
+                "use std::env;\n\nfn main() {\n    let args: Vec<String> = env::args().collect();\n    let path = args.get(1).expect(\"usage: myapp <file>\");\n    let text = std::fs::read_to_string(path).unwrap();\n    println!(\"{} lines\", text.lines().count());\n}\n",
+            )
+            .unwrap();
+            // show the workspace as ~/projects/myapp
+            unsafe { std::env::set_var("HOME", &root) };
+            let mut ag = crate::session::AgentSettings::new(ws.canonicalize().unwrap());
+            ag.mode = crate::session::AgentMode::Edit;
+            let mut a = Session::new("myapp");
+            a.created = at(0);
+            a.agent = Some(ag);
+            a.push(msg(
+                Role::User,
+                "add a --verbose flag that also prints the word count",
+                Some("kaiju"),
+                0,
+            ));
+            a.push(msg(Role::Assistant, "Let me look at the program first.\n<tool_call>\n{\"name\": \"read_file\", \"arguments\": {\"path\": \"src/main.rs\"}}\n</tool_call>", Some("Inkling"), 0));
+            a.push(msg(
+                Role::Tool,
+                &crate::agent::run(
+                    &crate::agent::ToolCall {
+                        name: "read_file".into(),
+                        args: serde_json::json!({"path": "src/main.rs"}),
+                    },
+                    &ws,
+                )
+                .unwrap(),
+                Some("read_file"),
+                0,
+            ));
+            let reply = "I'll check for --verbose and print the word count as well.\n<tool_call>\n{\"name\": \"edit_file\", \"arguments\": {\"path\": \"src/main.rs\", \"old_text\": \"    let path = args.get(1).expect(\\\"usage: myapp <file>\\\");\\n    let text = std::fs::read_to_string(path).unwrap();\\n    println!(\\\"{} lines\\\", text.lines().count());\", \"new_text\": \"    let verbose = args.iter().any(|a| a == \\\"--verbose\\\");\\n    let path = args.iter().skip(1).find(|a| !a.starts_with(\\\"--\\\")).expect(\\\"usage: myapp [--verbose] <file>\\\");\\n    let text = std::fs::read_to_string(path).unwrap();\\n    println!(\\\"{} lines\\\", text.lines().count());\\n    if verbose {\\n        println!(\\\"{} words\\\", text.split_whitespace().count());\\n    }\"}}\n</tool_call>";
+            a.push(msg(Role::Assistant, reply, Some("Inkling"), 1));
+            app.sessions = vec![main, research, party, a];
+            app.current = 3;
+            app.sidebar_sel = 3;
+            app.agent_after_reply(3, 1, inkling.clone(), reply);
+            assert!(
+                matches!(app.modal, Some(Modal::Approve { .. })),
+                "the edit should be waiting for approval"
+            );
+            std::fs::write(
+                format!("{dir}/agent.html"),
+                page("chat_killer-agent", &screen_html(&mut app, 124, 34)),
+            )
+            .unwrap();
+        }
+        let server = app.cfg.server.clone();
+        app.backend.shutdown(&server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The whole approval path with a scripted model reply: preview, the
     /// keys, the change on disk, /undo, commands, denial.
     #[cfg(feature = "agent")]

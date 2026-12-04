@@ -5,16 +5,28 @@ llama.cpp is built in, so GGUF models run inside chat_killer itself, with no sep
 server to install or manage. It also works with **Ollama** models. The default colour
 theme, *crimson*, is red on black; five others are built in.
 
-```
- chat_killer  #main │ ● Rosie (Qwen3-8B-Q4_K_M) [gguf] ctx 8192 · temp 0.8 · top-p 0.95        F1 help
- SESSIONS       │08:07 -!- Rosie [gguf] is ready (3.1s)
-1 #main       4 │08:07 < john> hello there
-2 #research   0 │08:07 <Rosie> Hi, I'm Rosie! How can I help?
- MODELS         │
-● Rosie g       │
- [08:07] [john] [1:#main 1/2] [⠙ 41 tok 23.4 t/s Esc stops]
-[#main] _
-```
+![chat_killer: an IRC-style chat with a local model, sessions and models in the sidebar](docs/screenshots/chat.png)
+
+*The crimson theme, with an example conversation. More screenshots below.*
+
+**Platforms:** Linux, on x86_64 and aarch64 (64-bit ARM). macOS and Windows have never been
+built or tested, and the agent build and single-file version are Linux-only.
+
+## How this was made
+
+chat_killer is a collaboration between a person and an AI:
+
+- **[KaijuKiller](https://github.com/KaijuKiller)** came up with the project and decides what it
+  does and how it looks. They chose the features and design, test every version on real hardware
+  (Arch Linux, a Quadro P6000 and an RTX 2080 Ti), report what breaks, and publish the releases.
+- **[Claude](https://www.anthropic.com/claude)**, Anthropic's AI model, working in Claude Code,
+  wrote the code: essentially all of the Rust, the changes to the vendored llama.cpp bindings, the
+  tests, the packaging and build scripts, this README, the manual, and the release builds.
+
+On GitHub, both are credited on every commit from 0.6.3 on: KaijuKiller as the commit's author
+and Claude as co-author. Whatever the commit metadata says, the code itself was written by Claude.
+It is reviewed and tested, but it was written by an AI; please read it with that in mind, and
+report anything that looks wrong.
 
 ## Features
 - **Built-in engine.** The llama.cpp engine starts when you open chat_killer and stops
@@ -61,6 +73,11 @@ theme, *crimson*, is red on black; five others are built in.
   history is trimmed to fit the context window.
 
 ## Agent build: chat_killer-agent
+
+![The agent's approval window: a proposed change to src/main.rs shown as a diff](docs/screenshots/agent.png)
+
+*Experimental: so far tested with small test models, not yet with a range of real tool-using models.*
+
 A separate program, `chat_killer-agent`, adds **agent chats**: the model can use tools on the
 files in a folder you choose, and keeps going until the job is done. In a chat, type
 `/agent ~/projects/myapp` and ask it something, or ask it to change something.
@@ -127,13 +144,13 @@ chat_killer --selftest path/to/model.gguf    # prints which CPU variant / GPU it
 ```
 
 ## Building from source
-chat_killer 0.4.1 builds on a newer llama.cpp than the published Rust bindings include, so it
-supports recent architectures such as Inkling 2. The updated bindings live in `vendor/`, with
-small compatibility fixes marked "chat_killer". `vendor/llama-cpp-sys-2/LLAMA_CPP_COMMIT` records
-the llama.cpp revision, and `chat_killer --version` prints it.
+chat_killer builds on a newer llama.cpp than the published Rust bindings include, so it supports
+recent architectures such as Inkling 2. The updated bindings live in `vendor/` (see
+[vendor/README.md](vendor/README.md) for what was changed). `vendor/llama-cpp-sys-2/LLAMA_CPP_COMMIT`
+records the llama.cpp revision, and `chat_killer --version` prints it.
 
 You need:
-- Rust 1.85+ (edition 2024)
+- Rust 1.88+ (edition 2024)
 - CMake, a C/C++ compiler, and Clang/libclang (used to build llama.cpp)
 
 ```bash
@@ -150,6 +167,12 @@ package), run `packaging/build-release.sh x86_64` (or `aarch64`); add `agent` fo
 chat_killer-agent. The pacman recipes for the prebuilt files are `packaging/arch-bin/PKGBUILD` and
 `packaging/arch-bin-agent/PKGBUILD`; run `makepkg -si` next to one and it downloads that release's
 files. The recipe that builds the package from source instead is `packaging/arch/PKGBUILD`.
+
+## Themes
+
+Six colour themes, switched in Settings (F2) or with `/theme`:
+
+![The six themes: crimson, emerald, cobalt, amber, amethyst and mono](docs/screenshots/themes.png)
 
 ## Keys
 | Key | Action |
@@ -190,6 +213,12 @@ was started). The single-file version also unpacks itself into `~/.cache/chat_ki
   `http://` URLs.
 - To use your terminal's own selection instead, hold Shift while dragging, or turn
   mouse support off in Settings.
+
+## Contributing and security
+
+Bug reports and ideas are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test
+and report problems. chat_killer-agent edits files and runs commands, so please report security
+problems privately, as described in [SECURITY.md](SECURITY.md).
 
 ## License
 chat_killer is MIT licensed (see `LICENSE`). The binaries include llama.cpp and other open-source

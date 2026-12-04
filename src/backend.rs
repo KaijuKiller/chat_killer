@@ -375,6 +375,19 @@ impl Slot {
     pub fn is_ready(&self) -> bool {
         matches!(self.state, SlotState::Ready { .. })
     }
+
+    /// A loaded-looking slot, for drawing the interface in tests.
+    #[cfg(test)]
+    pub fn demo(id: u64, source: ModelSource, device: &str) -> Self {
+        Self {
+            id,
+            source,
+            state: SlotState::Ready {
+                device: device.into(),
+            },
+            load_id: 0,
+        }
+    }
 }
 
 /// Result of a load event, for the app to report.

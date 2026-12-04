@@ -117,14 +117,16 @@ To RUN the prebuilt chat_killer:
 
 To BUILD chat_killer yourself (not needed for the prebuilt version):
 
-  * Rust 1.85 or newer (the project uses the 2024 edition).
+  * Linux. Building on macOS and Windows has never been tried; the
+    agent build and the single-file version are Linux-only.
+  * Rust 1.88 or newer (the project uses the 2024 edition).
     Install from https://rustup.rs if you don't have it.
   * CMake, a C and C++ compiler (gcc or clang), and Clang/libclang.
     These compile the built-in llama.cpp engine.
       Arch:            sudo pacman -S --needed base-devel cmake clang rust
       Debian/Ubuntu:   sudo apt install build-essential cmake clang
       Fedora:          sudo dnf install gcc-c++ cmake clang
-      macOS:           xcode-select --install && brew install cmake
+      macOS (untested): xcode-select --install && brew install cmake
 
 A TERMINAL that supports:
 
