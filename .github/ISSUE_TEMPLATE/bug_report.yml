@@ -1,0 +1,53 @@
+name: Bug report
+description: Something doesn't work, crashes, or looks wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Security problems go to the Security tab instead (see SECURITY.md), not here.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The output of `chat_killer --version` (or `chat_killer-agent --version`).
+      placeholder: chat_killer 0.6.3 (llama.cpp 212c547)
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      options:
+        - Arch package (pacman)
+        - Single file
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Distribution, CPU, and GPU with driver version if the GPU is involved.
+      placeholder: Arch Linux, Ryzen 7 5800X, RTX 2080 Ti (nvidia 580)
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      description: The model file's name (and where it came from), or the Ollama model name.
+      placeholder: Inkling-2-Mini-Q8_0.gguf from ggml-org
+  - type: textarea
+    id: log
+    attributes:
+      label: Engine log and other output
+      description: |
+        The end of `~/.local/share/chat_killer/engine.log` (`engine-agent.log` for chat_killer-agent).
+        For a model that won't load, also the output of `python3 tools/gguf_check.py model.gguf`.
+      render: text

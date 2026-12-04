@@ -597,6 +597,72 @@ impl LlamaModel {
         buff.truncate(res.try_into().expect("res is negative"));
         Ok(String::from_utf8(buff)?)
     }
+
+    /// chat_killer: format a conversation with the model's own chat template,
+    /// run by llama.cpp's Jinja engine (`common_chat_templates_apply`). Unlike
+    /// [`Self::apply_chat_template`] this works for templates llama.cpp has no
+    /// built-in pattern for. Messages are (role, content) pairs; NUL bytes are
+    /// removed.
+    ///
+    /// # Errors
+    /// The template's own error message, if it can't be run.
+    #[cfg(feature = "common")]
+    pub fn apply_chat_template_jinja(
+        &self,
+        chat: &[(&str, &str)],
+        add_ass: bool,
+    ) -> Result<JinjaChat, String> {
+        let cstr = |s: &str| CString::new(s.replace('\0', "")).expect("NUL bytes were removed");
+        let roles: Vec<CString> = chat.iter().map(|(r, _)| cstr(r)).collect();
+        let contents: Vec<CString> = chat.iter().map(|(_, c)| cstr(c)).collect();
+        let role_ptrs: Vec<*const c_char> = roles.iter().map(|c| c.as_ptr()).collect();
+        let content_ptrs: Vec<*const c_char> = contents.iter().map(|c| c.as_ptr()).collect();
+        let mut prompt: *mut c_char = std::ptr::null_mut();
+        let mut extra: *mut c_char = std::ptr::null_mut();
+        let mut error: *mut c_char = std::ptr::null_mut();
+        let status = unsafe {
+            llama_cpp_sys_2::llama_rs_chat_format_jinja(
+                self.model.as_ptr(),
+                role_ptrs.as_ptr(),
+                content_ptrs.as_ptr(),
+                chat.len(),
+                add_ass,
+                &mut prompt,
+                &mut extra,
+                &mut error,
+            )
+        };
+        // Copy out and free whatever the wrapper allocated.
+        let take = |p: *mut c_char| -> Option<String> {
+            if p.is_null() {
+                return None;
+            }
+            let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
+            unsafe { llama_cpp_sys_2::llama_rs_string_free(p) };
+            Some(s)
+        };
+        let (prompt, extra, error) = (take(prompt), take(extra), take(error));
+        if status != llama_cpp_sys_2::LLAMA_RS_STATUS_OK {
+            return Err(error.unwrap_or_else(|| format!("chat template failed (status {status})")));
+        }
+        let extra = extra.unwrap_or_default();
+        let fields: Vec<&str> = extra.split('\x1e').collect();
+        let list = |i: usize| -> Vec<String> {
+            fields
+                .get(i)
+                .map(|f| f.split('\x1f').filter(|s| !s.is_empty()).map(str::to_string).collect())
+                .unwrap_or_default()
+        };
+        let field = |i: usize| fields.get(i).map(|f| f.to_string()).unwrap_or_default();
+        Ok(JinjaChat {
+            prompt: prompt.unwrap_or_default(),
+            stops: list(0),
+            thinking_start: field(1),
+            thinking_ends: list(2),
+            preserved: list(3),
+            generation_prompt: field(4),
+        })
+    }
 }
 
 /// Generic helper function for extracting string values from the C API
@@ -639,4 +705,23 @@ impl Drop for LlamaModel {
     fn drop(&mut self) {
         unsafe { llama_cpp_sys_2::llama_free_model(self.model.as_mut_ptr()) }
     }
+}
+
+/// chat_killer: a conversation formatted by the model's own template
+/// ([`LlamaModel::apply_chat_template_jinja`]).
+#[cfg(feature = "common")]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JinjaChat {
+    /// The prompt to tokenize (with `add_special`).
+    pub prompt: String,
+    /// Extra strings that end the reply.
+    pub stops: Vec<String>,
+    /// The token that opens the model's thinking, e.g. `<think>` (or empty).
+    pub thinking_start: String,
+    /// The tokens that close it.
+    pub thinking_ends: Vec<String>,
+    /// Structural tokens of the format (message headers and the like).
+    pub preserved: Vec<String>,
+    /// What the template appends to open the model's turn.
+    pub generation_prompt: String,
 }

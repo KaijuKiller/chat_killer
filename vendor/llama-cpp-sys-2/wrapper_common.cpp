@@ -10,6 +10,7 @@
 
 #include "llama.cpp/common/common.h"
 #include "llama.cpp/common/fit.h"
+#include "llama.cpp/common/chat.h"
 #include "llama.cpp/common/json.h"
 #include "llama.cpp/common/json-schema-to-grammar.h"
 #include "llama.cpp/common/speculative.h"
@@ -343,6 +344,79 @@ extern "C" llama_rs_status llama_rs_mtp_speculative_accept(
         spec->draft_pending = false;
         return LLAMA_RS_STATUS_OK;
     } catch (...) {
+        return LLAMA_RS_STATUS_EXCEPTION;
+    }
+}
+
+// chat_killer: see wrapper_common.h.
+extern "C" llama_rs_status llama_rs_chat_format_jinja(
+    const struct llama_model * model,
+    const char * const * roles,
+    const char * const * contents,
+    size_t n_messages,
+    bool add_generation_prompt,
+    char ** out_prompt,
+    char ** out_extra,
+    char ** out_error) {
+    if (!model || !out_prompt || !out_extra || !out_error || (n_messages && (!roles || !contents))) {
+        return LLAMA_RS_STATUS_INVALID_ARGUMENT;
+    }
+    *out_prompt = nullptr;
+    *out_extra  = nullptr;
+    *out_error  = nullptr;
+    try {
+        auto tmpls = common_chat_templates_init(model, "");
+        common_chat_templates_inputs inputs;
+        inputs.use_jinja             = true;
+        inputs.add_generation_prompt = add_generation_prompt;
+        // The caller tokenizes with add_special, which adds BOS/EOS itself, so
+        // the template's own BOS/EOS text is stripped (as llama-server does).
+        const llama_vocab * vocab = llama_model_get_vocab(model);
+        inputs.add_bos = llama_vocab_get_add_bos(vocab);
+        inputs.add_eos = llama_vocab_get_add_eos(vocab);
+        for (size_t i = 0; i < n_messages; ++i) {
+            common_chat_msg msg;
+            msg.role    = roles[i] ? roles[i] : "";
+            msg.content = contents[i] ? contents[i] : "";
+            inputs.messages.push_back(std::move(msg));
+        }
+        const auto params = common_chat_templates_apply(tmpls.get(), inputs);
+        const auto join = [](const std::vector<std::string> & items) {
+            std::string out;
+            for (const auto & it : items) {
+                if (it.empty()) {
+                    continue;
+                }
+                if (!out.empty()) {
+                    out.push_back('\x1f');
+                }
+                out += it;
+            }
+            return out;
+        };
+        std::string extra = join(params.additional_stops);
+        extra += '\x1e';
+        extra += params.thinking_start_tag;
+        extra += '\x1e';
+        extra += join(params.thinking_end_tags);
+        extra += '\x1e';
+        extra += join(params.preserved_tokens);
+        extra += '\x1e';
+        extra += params.generation_prompt;
+        *out_prompt = llama_rs_dup_string(params.prompt.str());
+        *out_extra  = llama_rs_dup_string(extra);
+        if (!*out_prompt || !*out_extra) {
+            std::free(*out_prompt);
+            std::free(*out_extra);
+            *out_prompt = *out_extra = nullptr;
+            return LLAMA_RS_STATUS_ALLOCATION_FAILED;
+        }
+        return LLAMA_RS_STATUS_OK;
+    } catch (const std::exception & e) {
+        *out_error = llama_rs_dup_string(e.what());
+        return LLAMA_RS_STATUS_EXCEPTION;
+    } catch (...) {
+        *out_error = llama_rs_dup_string("unknown error in the chat template");
         return LLAMA_RS_STATUS_EXCEPTION;
     }
 }

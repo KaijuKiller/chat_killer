@@ -247,9 +247,10 @@ fn selftest(model: &std::path::Path) -> ExitCode {
             trigger: None,
             stop: vec![agent::TOOL_CLOSE.into()],
             special: true,
+            raw: true,
         };
         let p = config::ModelParams {
-            max_tokens: 256,
+            max_tokens: 1024,
             ..params
         };
         engine.generate(1, 2, messages, p, Arc::new(AtomicBool::new(false)), opts);

@@ -46,6 +46,25 @@ struct llama_sampler * llama_rs_sampler_init_grammar_lazy_patterns(
 
 llama_rs_status llama_rs_sampler_accept(struct llama_sampler * sampler, llama_token token);
 
+// chat_killer: format a conversation with the model's own chat template,
+// run by llama.cpp's Jinja engine (common_chat_templates_apply), so models
+// whose template llama_chat_apply_template doesn't recognise get their real
+// format. On success *out_prompt is the prompt and *out_extra describes the
+// template's output, as fields separated by '\x1e', list items by '\x1f':
+//   extra stop strings, thinking start tag, thinking end tags,
+//   structural tokens (e.g. message headers), generation prompt.
+// Both are freed with llama_rs_string_free. On failure *out_error says why
+// (also freed with llama_rs_string_free).
+llama_rs_status llama_rs_chat_format_jinja(
+    const struct llama_model * model,
+    const char * const * roles,
+    const char * const * contents,
+    size_t n_messages,
+    bool add_generation_prompt,
+    char ** out_prompt,
+    char ** out_extra,
+    char ** out_error);
+
 // Fit model/context params to device memory (wraps llama.cpp's common_fit_params).
 // Returns common_params_fit_status as an int: 0 = success, 1 = failure, 2 = error.
 int llama_rs_fit_params(

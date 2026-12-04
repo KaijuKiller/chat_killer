@@ -5,7 +5,7 @@
                      An IRC-style terminal chat client for
                         local large language models
 
-                              User Manual  -  v0.6.2
+                              User Manual  -  v0.6.3
 
 ================================================================================
 
@@ -117,14 +117,16 @@ To RUN the prebuilt chat_killer:
 
 To BUILD chat_killer yourself (not needed for the prebuilt version):
 
-  * Rust 1.85 or newer (the project uses the 2024 edition).
+  * Linux. Building on macOS and Windows has never been tried; the
+    agent build and the single-file version are Linux-only.
+  * Rust 1.88 or newer (the project uses the 2024 edition).
     Install from https://rustup.rs if you don't have it.
   * CMake, a C and C++ compiler (gcc or clang), and Clang/libclang.
     These compile the built-in llama.cpp engine.
       Arch:            sudo pacman -S --needed base-devel cmake clang rust
       Debian/Ubuntu:   sudo apt install build-essential cmake clang
       Fedora:          sudo dnf install gcc-c++ cmake clang
-      macOS:           xcode-select --install && brew install cmake
+      macOS (untested): xcode-select --install && brew install cmake
 
 A TERMINAL that supports:
 
@@ -163,8 +165,8 @@ WHICH DOWNLOAD?
   Each comes in two forms with exactly the same contents. Use whichever
   you like:
 
-    chat_killer-0.6.2-x86_64                  the single-file version
-    chat_killer-0.6.2-1-x86_64.pkg.tar.zst    the Arch Linux package
+    chat_killer-0.6.3-x86_64                  the single-file version
+    chat_killer-0.6.3-1-x86_64.pkg.tar.zst    the Arch Linux package
 
 WHAT'S INSIDE
 
@@ -184,13 +186,13 @@ WHAT'S INSIDE
 
 OPTION A: THE SINGLE FILE
 
-    chmod +x chat_killer-0.6.2-x86_64
-    ./chat_killer-0.6.2-x86_64
+    chmod +x chat_killer-0.6.3-x86_64
+    ./chat_killer-0.6.3-x86_64
 
   That's all. To run it as "chat_killer" from anywhere, copy it into a
   folder on your PATH:
 
-    install -m755 chat_killer-0.6.2-x86_64 ~/.local/bin/chat_killer
+    install -m755 chat_killer-0.6.3-x86_64 ~/.local/bin/chat_killer
 
   How it works: the file is a small launcher with the real program and
   its libraries packed inside. On the first run of each version it
@@ -209,7 +211,7 @@ OPTION A: THE SINGLE FILE
 
 OPTION B: THE ARCH LINUX PACKAGE
 
-    sudo pacman -U chat_killer-0.6.2-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-0.6.3-1-x86_64.pkg.tar.zst
 
   This installs (and pacman tracks):
 
@@ -1570,10 +1572,19 @@ THE BUILT-IN ENGINE
     is created with your context size and thread count (batch size 512).
     If GPU memory still runs out, the model is reloaded on the CPU.
   * Each reply: the conversation is formatted with the model's own chat
-    template (built into the GGUF file). Templates llama.cpp doesn't
-    recognise fall back to the common "ChatML" format. The text is then
-    tokenised and processed, and the reply is generated one token at a
-    time and streamed to the screen.
+    template (built into the GGUF file), run by llama.cpp's template
+    engine, so models with unusual formats (Inkling 2, for one) get
+    their real format. Only if a file has no usable template is the
+    common "ChatML" format used. The text is then tokenised and
+    processed, and the reply is generated one token at a time and
+    streamed to the screen.
+  * The reply ends at the model's end-of-turn token, or at the end
+    marker its template uses, even if the model writes that marker out
+    as text. The marker itself is never shown.
+  * Thinking: for models whose template marks a thinking section
+    (Inkling 2, for example), the thinking is not shown or kept; the
+    status bar says "thinking" while it lasts, and only the answer
+    appears. Message headers and similar format tokens are not shown.
   * Prompt caching: the engine remembers which tokens are already in
     the model's memory (the KV cache). A follow-up message in the same
     session only processes what's new, so replies start quickly even in
@@ -1754,11 +1765,22 @@ The model ignores earlier parts of a long conversation
     Raise Context size if you have the memory, or start a new session.
 
 The model's replies look broken, or carry on talking as me
-    The model's chat template may not be one llama.cpp recognises, so
-    the ChatML fallback was used (section 18). Use a GGUF that includes
-    its chat template (most recent "-Instruct" or "-Chat" GGUF files do),
-    or run that model through Ollama. Base (non-chat) models aren't
-    trained to hold a conversation.
+    The GGUF file probably has no chat template, so the ChatML fallback
+    was used (section 18). Use a GGUF that includes its chat template
+    (most recent "-Instruct" or "-Chat" GGUF files do), or run that model
+    through Ollama. Base (non-chat) models aren't trained to hold a
+    conversation.
+
+"check_tensor_dims: tensor 'blk.N....' not found" when loading
+    The file's layout doesn't match what llama.cpp expects for its
+    architecture: usually a GGUF made with a different or early
+    converter (some Unsloth Inkling 2 Mini files are like this). No
+    program built on llama.cpp can load it. Get a GGUF made with
+    llama.cpp's own converter (e.g. from ggml-org or bartowski).
+    To see what a file contains (architecture, settings, and which
+    tensors each layer has), run the checker from the source:
+      python3 tools/gguf_check.py model.gguf
+    It reads only the file's header and needs nothing installed.
 
 Timestamps are in UTC on Windows
     This is a known limitation; see section 20.
@@ -1790,15 +1812,18 @@ Everything is broken and I want a fresh start
   * Because the engine runs inside chat_killer, a rare llama.cpp crash
     on a badly damaged model file closes chat_killer too. Files without
     the GGUF signature are refused up front to avoid this.
-  * The built-in engine uses llama.cpp's own chat-template support,
-    which covers the common model families but not every custom template.
+  * Chat templates are run by llama.cpp's template engine. A template
+    that uses features it doesn't support falls back to llama.cpp's
+    built-in formats, then to ChatML.
   * Timestamps use local time on Linux and macOS, but UTC on Windows.
   * The token count and speed in the status bar are approximate.
   * The context trimming estimate is cautious, not exact. It may leave
     out a little more history than strictly needed.
   * The input history is not saved between runs.
-  * "Thinking" output that some models send separately from the answer
-    is not shown. Only the answer text is.
+  * "Thinking" output is not shown, only the answer: both when a model
+    sends it separately from the answer, and when its template marks a
+    thinking section (Inkling 2). Models that write their thinking as
+    ordinary text, without such markers, show it in the reply.
   * Only basic Markdown formatting: code fences are coloured, but bold,
     headings and tables are shown as plain text.
   * Drag and drop depends on your terminal pasting the file's path.
@@ -2034,13 +2059,13 @@ INSTALLING
 
   It comes as its own files, next to the normal ones:
 
-    chat_killer-agent-0.6.2-x86_64                  single file
-    chat_killer-agent-0.6.2-1-x86_64.pkg.tar.zst    Arch package
+    chat_killer-agent-0.6.3-x86_64                  single file
+    chat_killer-agent-0.6.3-1-x86_64.pkg.tar.zst    Arch package
 
   (and the same for aarch64). Install exactly like chat_killer
   (section 3), e.g.
 
-    sudo pacman -U chat_killer-agent-0.6.2-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-agent-0.6.3-1-x86_64.pkg.tar.zst
 
   and start it with:  chat_killer-agent
 
