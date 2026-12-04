@@ -59,6 +59,7 @@ variables:
 | engine round trip (load, chat, prompt cache) | `CHAT_KILLER_TEST_MODEL=model.gguf` (optionally `CHAT_KILLER_TEST_MODEL2`) `cargo test --release -- --ignored engine_round_trip` |
 | the model's own chat template | `CHAT_KILLER_TEST_TEMPLATE_MODEL=model.gguf cargo test --release -- --ignored template --nocapture` (`CHAT_KILLER_TEST_TEMPLATE_EXPECT`, `_END`, `_TOKEN` and `_THINK` add checks) |
 | Inkling-style replies (thinking hidden, stop token) | `CHAT_KILLER_TEST_INKLING_MODEL=model.gguf cargo test --release -- --ignored inkling_reply` |
+| Qwen-style replies (template opens `<think>`) | `CHAT_KILLER_TEST_QWEN_MODEL=model.gguf cargo test --release -- --ignored qwen_reply` (needs Qwen's special tokens at their usual ids) |
 | sandboxed offline `cargo build` | `CK_CARGO_PROJECT=<a cargo project> cargo test --release --features agent sandbox_uses_home_toolchains` |
 
 Any GGUF file works for a quick check, even a tiny one with random weights:

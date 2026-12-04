@@ -56,7 +56,10 @@ rm -rf "$STAGE" && mkdir -p "$STAGE/lib"
 install -m755 "$REL/chat_killer" "$STAGE/$APP"
 # Core libraries under the names the program links to (e.g. libllama.so.0).
 for lib in libllama libllama-common libggml libggml-base; do
-  real=$(ls "$OUT"/lib/$lib.so.*.*.* | head -1)
+  # The newest build of each: after a llama.cpp update the build folder still
+  # holds the previous version's files too (e.g. libggml-base.so.1.0.0 next to
+  # libggml-base.so.1.2.0), and mixing versions breaks the backends.
+  real=$(ls -t "$OUT"/lib/$lib.so.*.*.* | head -1)
   soname=$(readelf -d "$real" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
   install -m755 "$real" "$STAGE/lib/$soname"
 done
@@ -74,6 +77,26 @@ for f in "$STAGE/$APP" "$STAGE"/lib/*; do
   readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'
 done | sort -u > "$DIST/$NAME-needs.txt"
 echo "== system libraries needed:"; grep -v -e '^libllama' -e '^libggml' "$DIST/$NAME-needs.txt" | tr '\n' ' '; echo
+
+# Every bundled library must load with the bundled core libraries (catches a
+# mix of llama.cpp versions). Only possible for the build machine's own
+# architecture; a missing system GPU driver library is fine.
+if [ "$ARCH" = "$(uname -m)" ]; then
+  python3 - "$STAGE/lib" <<'PY'
+import ctypes, os, sys
+lib = sys.argv[1]
+bad = []
+for name in ["libggml-base.so.1", "libggml.so.1", "libllama.so.1", "libllama-common.so.1"] + sorted(
+        f for f in os.listdir(lib) if f.startswith("libggml-cpu-")):
+    try:
+        ctypes.CDLL(os.path.join(lib, name), mode=ctypes.RTLD_GLOBAL if not name.startswith("libggml-cpu") else ctypes.RTLD_LOCAL)
+    except OSError as e:
+        bad.append(f"{name}: {e}")
+if bad:
+    sys.exit("bundled libraries don't load together:\n  " + "\n  ".join(bad))
+print("== all bundled libraries load")
+PY
+fi
 
 tar -C "$DIST/.stage" -czf "$DIST/$NAME-files.tar.gz" "$NAME"
 # The single file: launcher + everything except the docs.

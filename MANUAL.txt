@@ -5,7 +5,7 @@
                      An IRC-style terminal chat client for
                         local large language models
 
-                              User Manual  -  v0.6.3
+                              User Manual  -  v0.6.4
 
 ================================================================================
 
@@ -165,8 +165,8 @@ WHICH DOWNLOAD?
   Each comes in two forms with exactly the same contents. Use whichever
   you like:
 
-    chat_killer-0.6.3-x86_64                  the single-file version
-    chat_killer-0.6.3-1-x86_64.pkg.tar.zst    the Arch Linux package
+    chat_killer-0.6.4-x86_64                  the single-file version
+    chat_killer-0.6.4-1-x86_64.pkg.tar.zst    the Arch Linux package
 
 WHAT'S INSIDE
 
@@ -186,13 +186,13 @@ WHAT'S INSIDE
 
 OPTION A: THE SINGLE FILE
 
-    chmod +x chat_killer-0.6.3-x86_64
-    ./chat_killer-0.6.3-x86_64
+    chmod +x chat_killer-0.6.4-x86_64
+    ./chat_killer-0.6.4-x86_64
 
   That's all. To run it as "chat_killer" from anywhere, copy it into a
   folder on your PATH:
 
-    install -m755 chat_killer-0.6.3-x86_64 ~/.local/bin/chat_killer
+    install -m755 chat_killer-0.6.4-x86_64 ~/.local/bin/chat_killer
 
   How it works: the file is a small launcher with the real program and
   its libraries packed inside. On the first run of each version it
@@ -211,7 +211,7 @@ OPTION A: THE SINGLE FILE
 
 OPTION B: THE ARCH LINUX PACKAGE
 
-    sudo pacman -U chat_killer-0.6.3-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-0.6.4-1-x86_64.pkg.tar.zst
 
   This installs (and pacman tracks):
 
@@ -1631,13 +1631,15 @@ STOPPING A REPLY
     The file isn't a GGUF model (or the download is incomplete).
     Re-download it, and check the name ends in .gguf.
 
-"... unknown model architecture: '<name>'"
-    The model uses an architecture newer than the llama.cpp built into
-    your chat_killer. "chat_killer --version" shows which llama.cpp it
-    has, e.g. "chat_killer 0.4.1 (llama.cpp 212c547)". Brand-new model
-    families need a chat_killer built with a newer llama.cpp; until then,
-    run the model through Ollama if Ollama already supports it.
-    (0.4.1 added Inkling 2, among others.)
+"... unknown model architecture: '<name>'"  /
+"... unknown pre-tokenizer type: '<name>'"
+    The model is newer than the llama.cpp built into your chat_killer:
+    either its architecture or the way its tokenizer splits text. The
+    version "chat_killer --version" shows which llama.cpp it has, e.g.
+    "chat_killer 0.6.4 (llama.cpp 8b8de44)". Brand-new model families
+    need a chat_killer built with a newer llama.cpp; until then, run the
+    model through Ollama if Ollama already supports it. (0.4.1 added
+    Inkling 2; 0.6.4 added Qwen 4.)
 
 "llama.cpp could not load ...  (see engine.log for details)"
     Open engine.log in the data folder (section 17). Common causes:
@@ -2059,13 +2061,13 @@ INSTALLING
 
   It comes as its own files, next to the normal ones:
 
-    chat_killer-agent-0.6.3-x86_64                  single file
-    chat_killer-agent-0.6.3-1-x86_64.pkg.tar.zst    Arch package
+    chat_killer-agent-0.6.4-x86_64                  single file
+    chat_killer-agent-0.6.4-1-x86_64.pkg.tar.zst    Arch package
 
   (and the same for aarch64). Install exactly like chat_killer
   (section 3), e.g.
 
-    sudo pacman -U chat_killer-agent-0.6.3-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-agent-0.6.4-1-x86_64.pkg.tar.zst
 
   and start it with:  chat_killer-agent
 

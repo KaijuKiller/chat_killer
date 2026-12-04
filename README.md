@@ -23,7 +23,7 @@ chat_killer is a collaboration between a person and an AI:
   wrote the code: essentially all of the Rust, the changes to the vendored llama.cpp bindings, the
   tests, the packaging and build scripts, this README, the manual, and the release builds.
 
-On GitHub, both are credited on every commit from 0.6.3 on: KaijuKiller as the commit's author
+On GitHub, both are credited on every commit from 0.6.4 on: KaijuKiller as the commit's author
 and Claude as co-author. Whatever the commit metadata says, the code itself was written by Claude.
 It is reviewed and tested, but it was written by an AI; please read it with that in mind, and
 report anything that looks wrong.
@@ -97,7 +97,7 @@ files in a folder you choose, and keeps going until the job is done. In a chat, 
 - **You stay in control:** `/permissions ask` also asks before read-only tools, `/steps N`
   limits the steps per message, and Esc stops the agent.
 - **Installs next to chat_killer**, with its own single file and pacman package
-  (`chat_killer-agent-0.6.3-1-x86_64.pkg.tar.zst`). Both share your settings, models and chats;
+  (`chat_killer-agent-0.6.4-1-x86_64.pkg.tar.zst`). Both share your settings, models and chats;
   agent chats are marked `%`. The normal chat_killer contains no agent code at all.
 - **Works best with tool-trained models** (Qwen, Llama 3.1+, Mistral, Hermes) and a context of
   16384+ tokens. See MANUAL.txt section 22.
@@ -116,16 +116,16 @@ quietly runs on the CPU. Everything is inside the download, so it all works offl
 
 **Single file**, which runs anywhere and needs no installation:
 ```bash
-chmod +x chat_killer-0.6.3-x86_64
-./chat_killer-0.6.3-x86_64
+chmod +x chat_killer-0.6.4-x86_64
+./chat_killer-0.6.4-x86_64
 ```
 On first run it unpacks itself (about 60 MB) into `~/.cache/chat_killer/<version>/`, which
 takes about a second. Later runs start instantly. To run it as `chat_killer`, copy it somewhere
-on your PATH, e.g. `install -m755 chat_killer-0.6.3-x86_64 ~/.local/bin/chat_killer`.
+on your PATH, e.g. `install -m755 chat_killer-0.6.4-x86_64 ~/.local/bin/chat_killer`.
 
 **Arch Linux package**, installed with pacman:
 ```bash
-sudo pacman -U chat_killer-0.6.3-1-x86_64.pkg.tar.zst      # or ...-aarch64.pkg.tar.zst
+sudo pacman -U chat_killer-0.6.4-1-x86_64.pkg.tar.zst      # or ...-aarch64.pkg.tar.zst
 ```
 It installs into `/usr/lib/chat_killer/` (plus `/usr/bin/chat_killer` and the docs), with
 nothing unpacked at runtime. Remove it with `sudo pacman -R chat_killer`.
@@ -145,7 +145,7 @@ chat_killer --selftest path/to/model.gguf    # prints which CPU variant / GPU it
 
 ## Building from source
 chat_killer builds on a newer llama.cpp than the published Rust bindings include, so it supports
-recent architectures such as Inkling 2. The updated bindings live in `vendor/` (see
+recent architectures such as Inkling 2 and Qwen 4. The updated bindings live in `vendor/` (see
 [vendor/README.md](vendor/README.md) for what was changed). `vendor/llama-cpp-sys-2/LLAMA_CPP_COMMIT`
 records the llama.cpp revision, and `chat_killer --version` prints it.
 
