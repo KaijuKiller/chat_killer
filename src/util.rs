@@ -160,11 +160,18 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 pub fn wrap_joined(text: &str, width: usize) -> Vec<(String, Join)> {
     let width = width.max(1);
     let mut lines = Vec::new();
-    let mut cur = String::new();
-    let mut cur_w = 0usize;
+    // Leading spaces (code indentation) are kept on the first line.
+    let rest = text.trim_start_matches(' ');
+    let indent = text.len() - rest.len();
+    let (mut cur, text, mut base) = if indent > 0 && indent < width && !rest.is_empty() {
+        (" ".repeat(indent), rest, indent)
+    } else {
+        (String::new(), text, 0)
+    };
+    let mut cur_w = cur.len();
     let mut cur_join = Join::NewLine;
     for (i, word) in text.split(' ').enumerate() {
-        let sep = usize::from(i > 0 && !cur.is_empty());
+        let sep = usize::from(i > 0 && cur.len() > base);
         let ww = str_width(word);
         if cur_w + sep + ww <= width {
             if sep == 1 {
@@ -174,9 +181,10 @@ pub fn wrap_joined(text: &str, width: usize) -> Vec<(String, Join)> {
             cur_w += sep + ww;
             continue;
         }
-        if !cur.is_empty() {
+        if cur.len() > base {
             lines.push((std::mem::take(&mut cur), cur_join));
             cur_w = 0;
+            base = 0;
             cur_join = Join::Space;
         }
         if ww <= width {
@@ -437,6 +445,20 @@ mod tests {
         assert_eq!(wrap("hello world foo", 11), vec!["hello world", "foo"]);
         assert_eq!(wrap("abcdefghij", 4), vec!["abcd", "efgh", "ij"]);
         assert_eq!(wrap("", 10), vec![""]);
+    }
+
+    #[test]
+    fn wrap_keeps_indentation() {
+        assert_eq!(wrap("    let x = 1;", 40), vec!["    let x = 1;"]);
+        assert_eq!(wrap("        if a {", 40), vec!["        if a {"]);
+        // the indent stays on the first line only; inner spacing is kept
+        assert_eq!(wrap("  aa bb cc", 7), vec!["  aa bb", "cc"]);
+        assert_eq!(wrap("a  b", 10), vec!["a  b"]);
+        // a long first word after the indent is split, not left alone
+        assert_eq!(wrap("  abcdefgh", 6), vec!["  abcd", "efgh"]);
+        // indentation wider than the line, and blank indented lines
+        assert_eq!(wrap("        x", 4), vec!["x"]);
+        assert_eq!(wrap("    ", 10), vec![""]);
     }
 
     #[test]
