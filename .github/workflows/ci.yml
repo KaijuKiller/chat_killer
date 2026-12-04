@@ -25,9 +25,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install build tools and bubblewrap
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev bubblewrap
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends cmake clang libclang-dev bubblewrap
           # Ubuntu 24.04 blocks the unprivileged user namespaces bubblewrap
           # needs; allow them so the agent's sandbox tests really run.
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
@@ -66,9 +67,10 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install build tools
+        timeout-minutes: 10
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake clang libclang-dev
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends cmake clang libclang-dev
 
       - name: Rust 1.88
         run: |
