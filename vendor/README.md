@@ -3,13 +3,13 @@
 chat_killer runs models with [llama.cpp](https://github.com/ggml-org/llama.cpp), through the
 Rust bindings [`llama-cpp-2` and `llama-cpp-sys-2`](https://github.com/utilityai/llama-cpp-rs)
 0.1.161. The published bindings bundle an older llama.cpp than chat_killer needs (newer
-architectures such as Inkling 2), so both crates are kept here and wired in through
+architectures such as Inkling 2 and Qwen 4), so both crates are kept here and wired in through
 `[patch.crates-io]` in the top-level `Cargo.toml`.
 
 | Folder | What it is |
 |---|---|
 | `llama-cpp-sys-2/` | the C/C++ build and raw bindings, with chat_killer's changes |
-| `llama-cpp-sys-2/llama.cpp/` | llama.cpp at commit `212c547` (see `LLAMA_CPP_COMMIT`), **unmodified**: upstream's files as they are, without its repository tooling, CI, docs and examples |
+| `llama-cpp-sys-2/llama.cpp/` | llama.cpp at commit `8b8de44` (see `LLAMA_CPP_COMMIT`), **unmodified**: upstream's files as they are, without its repository tooling, CI, docs and examples |
 | `llama-cpp-2/` | the safe Rust API, with chat_killer's changes |
 
 Both crates are licensed MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`); llama.cpp is MIT

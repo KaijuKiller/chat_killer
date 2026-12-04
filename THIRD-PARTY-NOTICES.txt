@@ -13,7 +13,7 @@ here; they come with your system under their own licenses.
 Components: llama.cpp and 9 libraries it vendors; 87 Rust crates.
 
 ==============================================================================
-llama.cpp / ggml (bundled, commit 212c547fe908b288f6659d48741e6ffac1ff409c)  —  MIT
+llama.cpp / ggml (bundled, commit 8b8de44c287ae2390adbb7a6d7e251f514602c43)  —  MIT
 https://github.com/ggml-org/llama.cpp
 ==============================================================================
 

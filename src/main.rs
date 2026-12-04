@@ -210,7 +210,11 @@ fn selftest(model: &std::path::Path) -> ExitCode {
         messages,
         params.clone(),
         cancel,
-        engine::GenOpts::default(),
+        // Show everything: a thinking model's reply starts hidden otherwise.
+        engine::GenOpts {
+            raw: true,
+            ..engine::GenOpts::default()
+        },
     );
     let mut pieces = 0usize;
     print!("[..] reply: ");

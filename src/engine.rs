@@ -1281,6 +1281,67 @@ mod tests {
         engine.shutdown();
     }
 
+    /// The same for a Qwen-style reply (ChatML, and a template that opens the
+    /// reply inside <think>): the thinking is hidden, the answer shown, and the
+    /// reply ends at the end-of-generation token.
+    ///   CHAT_KILLER_TEST_QWEN_MODEL=<model with Qwen's template and tokens> cargo test -- --ignored qwen_reply
+    #[test]
+    #[ignore]
+    fn qwen_reply_shows_only_the_answer() {
+        use std::time::Duration;
+        let path = PathBuf::from(
+            std::env::var("CHAT_KILLER_TEST_QWEN_MODEL").expect("set CHAT_KILLER_TEST_QWEN_MODEL"),
+        );
+        let (tx, rx) = mpsc::channel();
+        let mut engine = Engine::start(tx);
+        let auto = Placement {
+            pref: DevicePref::Auto,
+            single_gpu: false,
+        };
+        let params = ModelParams {
+            max_tokens: 200,
+            ctx_size: 2048,
+            seed: 7,
+            ..Default::default()
+        };
+        engine.load(1, 1, path, params.clone(), auto);
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                BackendEvent::Devices(_) => {}
+                BackendEvent::LoadReady { load_id: 1, .. } => break,
+                other => panic!("load failed: {other:?}"),
+            }
+        }
+        // The prompt already ends with <think>, so the model starts thinking.
+        // 151668 is </think> in Qwen 3 / 4 files. A grammar can't produce an
+        // end-of-generation token like <|im_end|> before it is complete, so it
+        // ends after the answer; llama.cpp then only allows end-of-generation.
+        let grammar = "root ::= \" hidden plan\" <[151668]> \" Paris is the capital\"\n";
+        let opts = GenOpts {
+            grammar: Some(grammar.into()),
+            ..GenOpts::default()
+        };
+        let msgs = vec![ChatMsg {
+            role: "user",
+            content: "what is the capital of France?".into(),
+        }];
+        engine.generate(1, 9, msgs, params, Arc::new(AtomicBool::new(false)), opts);
+        let mut reply = String::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(60)).unwrap() {
+                BackendEvent::Token { text, .. } => reply.push_str(&text),
+                BackendEvent::GenDone { error, .. } => {
+                    assert!(error.is_none(), "generation failed: {error:?}");
+                    break;
+                }
+                _ => {}
+            }
+        }
+        println!("shown: {reply:?}");
+        assert_eq!(reply.trim(), "Paris is the capital");
+        engine.shutdown();
+    }
+
     #[test]
     fn stop_cleaning() {
         let got = clean_stops(vec![

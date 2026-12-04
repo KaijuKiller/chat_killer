@@ -2,7 +2,7 @@
 # packaging/build-release.sh (chat_killer-<ver>-<arch>-files.tar.gz).
 
 pkgname=chat_killer
-pkgver=0.6.3
+pkgver=0.6.4
 pkgrel=1
 pkgdesc='IRC-style terminal chat client for local LLMs with a built-in llama.cpp engine (prebuilt; all CPUs + Vulkan)'
 arch=('x86_64' 'aarch64')
