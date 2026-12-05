@@ -114,7 +114,17 @@ pub struct ModelParams {
     pub gpu_layers: i64,
     /// 0 = backend default
     pub threads: i64,
+    /// How much the model thinks before answering: "" = the model's default,
+    /// or one of THINKING_LEVELS. Passed to the model's chat template.
+    pub thinking: String,
+    /// Element type of the context's key/value cache: "f16", "q8_0" or "q4_0".
+    pub kv_cache: String,
 }
+
+/// The thinking settings, besides "" (the model's default).
+pub const THINKING_LEVELS: [&str; 5] = ["off", "low", "medium", "high", "max"];
+/// The KV cache types offered.
+pub const KV_CACHE_TYPES: [&str; 3] = ["f16", "q8_0", "q4_0"];
 
 impl Default for ModelParams {
     fn default() -> Self {
@@ -131,6 +141,8 @@ impl Default for ModelParams {
             ctx_size: 4096,
             gpu_layers: -1,
             threads: 0,
+            thinking: String::new(),
+            kv_cache: "f16".into(),
         }
     }
 }
@@ -141,6 +153,7 @@ impl ModelParams {
         self.ctx_size != other.ctx_size
             || self.gpu_layers != other.gpu_layers
             || self.threads != other.threads
+            || self.kv_cache != other.kv_cache
     }
 }
 

@@ -701,13 +701,17 @@ impl Backend {
                 if !opts.stop.is_empty() {
                     options["stop"] = json!(opts.stop);
                 }
-                let body = json!({
+                let mut body = json!({
                     "model": name,
                     "messages": messages,
                     "stream": true,
                     "keep_alive": s.ollama_keep_alive,
                     "options": options,
                 });
+                // Ollama's levels exist for few models; only "off" is passed.
+                if p.thinking == "off" {
+                    body["think"] = json!(false);
+                }
                 let (mgr, settings, tx) = (self.ollama.clone(), s.clone(), self.tx.clone());
                 thread::spawn(move || {
                     let url = format!("{}/api/chat", current_ollama(&mgr, &settings));

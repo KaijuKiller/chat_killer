@@ -454,7 +454,7 @@ impl App {
                             format!(" on {device}")
                         };
                         self.notice(format!(
-                            "{} [{}] is ready{on} ({secs:.1}s) — ctx {}, temp {}, top-p {}.{}",
+                            "{} [{}] is ready{on} ({secs:.1}s) — ctx {}, temp {}, top-p {}{}{}.{}",
                             self.cfg.display_name(&source),
                             source.kind(),
                             if p.ctx_size > 0 {
@@ -464,6 +464,16 @@ impl App {
                             },
                             p.temperature,
                             p.top_p,
+                            if p.thinking.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", thinking {}", p.thinking)
+                            },
+                            if p.kv_cache == "f16" || source.kind() != "gguf" {
+                                String::new()
+                            } else {
+                                format!(", KV {}", p.kv_cache)
+                            },
                             if party { "" } else { " Say something!" }
                         ));
                     }

@@ -465,7 +465,44 @@ pub fn params_fields(p: &ModelParams) -> Vec<Field> {
             Kind::Int { min: 0, max: 4096 },
             "CPU threads for inference (0 = automatic). [reload]",
         ),
+        Field::new(
+            "thinking",
+            "Thinking",
+            &p.thinking,
+            Kind::Choice(thinking_choices()),
+            "How much a thinking model reasons before answering. Levels the model doesn't have use the nearest it has. Ollama: only off.",
+        ),
+        Field::new(
+            "kv_cache",
+            "KV cache",
+            &p.kv_cache,
+            Kind::Choice(
+                crate::config::KV_CACHE_TYPES
+                    .iter()
+                    .map(|t| (t.to_string(), kv_cache_label(t).to_string()))
+                    .collect(),
+            ),
+            "Memory format of the context. q8_0 halves its memory, nearly lossless; q4_0 quarters it. GGUF only. [reload]",
+        ),
     ]
+}
+
+fn thinking_choices() -> Vec<(String, String)> {
+    let mut v = vec![(String::new(), "model default".to_string())];
+    v.extend(
+        crate::config::THINKING_LEVELS
+            .iter()
+            .map(|l| (l.to_string(), l.to_string())),
+    );
+    v
+}
+
+fn kv_cache_label(t: &str) -> &'static str {
+    match t {
+        "q8_0" => "q8_0 (half the memory)",
+        "q4_0" => "q4_0 (a quarter)",
+        _ => "f16 (full quality)",
+    }
 }
 
 pub fn params_from(f: &Form) -> ModelParams {
@@ -482,6 +519,8 @@ pub fn params_from(f: &Form) -> ModelParams {
         ctx_size: f.int("ctx_size"),
         gpu_layers: f.int("gpu_layers"),
         threads: f.int("threads"),
+        thinking: f.get("thinking").to_string(),
+        kv_cache: f.get("kv_cache").to_string(),
     }
 }
 

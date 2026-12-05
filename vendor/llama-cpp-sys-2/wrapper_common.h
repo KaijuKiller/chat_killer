@@ -55,12 +55,16 @@ llama_rs_status llama_rs_sampler_accept(struct llama_sampler * sampler, llama_to
 //   structural tokens (e.g. message headers), generation prompt.
 // Both are freed with llama_rs_string_free. On failure *out_error says why
 // (also freed with llama_rs_string_free).
+// enable_thinking: -1 = the template's default, 0 = off, 1 = on.
+// reasoning_effort: a template variable (e.g. "low"); NULL or "" = not set.
 llama_rs_status llama_rs_chat_format_jinja(
     const struct llama_model * model,
     const char * const * roles,
     const char * const * contents,
     size_t n_messages,
     bool add_generation_prompt,
+    int enable_thinking,
+    const char * reasoning_effort,
     char ** out_prompt,
     char ** out_extra,
     char ** out_error);
