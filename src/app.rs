@@ -1488,10 +1488,14 @@ impl App {
         self.scroll = 0;
 
         // File paths first: on Unix an absolute path also starts with '/'.
-        if let Some(paths) = util::parse_dropped_gguf(&text) {
+        // But "/load /models/x.gguf" is a command: its first word has no
+        // other slash and is not a file.
+        if !util::is_command_line(&text)
+            && let Some(paths) = util::parse_dropped_gguf(&text)
+        {
             return self.open_gguf(paths);
         }
-        if util::looks_like_gguf_path(&text) {
+        if !util::is_command_line(&text) && util::looks_like_gguf_path(&text) {
             self.error(format!("file not found: {}", text.trim()));
             return;
         }
@@ -4029,6 +4033,24 @@ mod tests {
         for want in ["AGENT", "CONTEXT", "1.5k / 4.1k", "CHANGES", "none yet"] {
             assert!(text.contains(want), "panel lacks {want:?}");
         }
+        let server = app.cfg.server.clone();
+        app.backend.shutdown(&server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_command_takes_an_absolute_path() {
+        let root = std::env::temp_dir().join(format!("ck-loadcmd-{}", std::process::id()));
+        let (mut app, _) = demo_app(&root);
+        let model = root.join("m.gguf");
+        std::fs::write(&model, b"GGUF\x03\0\0\0").unwrap();
+        app.input
+            .insert_str(&format!("/load {}", model.display()), false);
+        app.submit();
+        assert!(
+            matches!(app.modal, Some(Modal::Form(..))),
+            "the load menu should open"
+        );
         let server = app.cfg.server.clone();
         app.backend.shutdown(&server);
         let _ = std::fs::remove_dir_all(&root);
