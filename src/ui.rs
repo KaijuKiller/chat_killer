@@ -251,6 +251,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let sel_in_sessions = focused && app.sidebar_sel < n_sessions;
     f.render_widget(header("SESSIONS", sel_in_sessions, sh.width), sh);
     let gen_sid = app.generation.as_ref().map(|g| g.session_id.clone());
+    let num_w = n_sessions.to_string().len();
     let items: Vec<ListItem> = app
         .sessions
         .iter()
@@ -258,11 +259,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         .map(|(i, sess)| {
             let count = format!("{}", sess.chat_count());
             let busy = gen_sid.as_deref() == Some(sess.id.as_str());
-            let num = if i < 10 {
-                format!("{} ", (i + 1) % 10)
-            } else {
-                "  ".into()
-            };
+            let num = format!("{:>num_w$} ", i + 1);
             let marker = if busy { spinner(app) } else { sess.marker() };
             let name_w = w.saturating_sub(count.len() + num.len() + 3);
             let name = truncate(&sess.name, name_w);
@@ -1467,7 +1464,8 @@ fn draw_help(f: &mut Frame, scroll: u16, area: Rect) {
             &[
                 ("Tab", "toggle focus between input and sidebar"),
                 ("Alt+↑/↓  Ctrl+X", "previous / next session"),
-                ("Alt+1…9", "jump to session N"),
+                ("Alt+1…9  Alt+0", "jump to session 1–9 / 10"),
+                ("/go <N|name>", "jump to any session by number or name"),
                 ("Ctrl+N", "new session"),
                 ("Ctrl+B", "show / hide sidebar"),
                 (
@@ -1486,6 +1484,7 @@ fn draw_help(f: &mut Frame, scroll: u16, area: Rect) {
                 ("Enter", "open session / load saved model"),
                 ("e", "edit saved model parameters"),
                 ("r  n  d", "rename / new / delete (or forget model)"),
+                ("Shift+↑/↓", "move the session up / down the list"),
             ],
         ),
         (
@@ -1503,6 +1502,7 @@ fn draw_help(f: &mut Frame, scroll: u16, area: Rect) {
                 ),
                 ("/retry", "regenerate the last reply"),
                 ("/new [name]  /rename <name>", "create / rename session"),
+                ("/move <N>", "make this session number N"),
                 ("/delete  /clear", "delete / clear the session"),
                 ("/export", "write an IRC-style .log file"),
                 ("/nick <name>", "change your nick"),

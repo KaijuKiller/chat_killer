@@ -271,6 +271,7 @@ impl App {
         let store = SessionStore::new(&paths.sessions);
         let (mut sessions, w) = store.load_all();
         warnings.extend(w);
+        crate::session::apply_order(&mut sessions, &cfg.session_order);
         if sessions.is_empty() {
             let s = Session::new("main");
             let _ = store.save(&s);
@@ -789,6 +790,24 @@ impl App {
             }
             KeyCode::PageUp => return self.scroll_by(self.page_height.max(2) as isize - 1),
             KeyCode::PageDown => return self.scroll_by(-(self.page_height.max(2) as isize - 1)),
+            // In the sidebar, Shift+↑/↓ moves the selected chat.
+            KeyCode::Up | KeyCode::Down
+                if shift
+                    && self.focus == Focus::Sidebar
+                    && self.sidebar_sel < self.sessions.len() =>
+            {
+                let from = self.sidebar_sel;
+                let to = if key.code == KeyCode::Up {
+                    from.checked_sub(1)
+                } else {
+                    Some(from + 1).filter(|&t| t < self.sessions.len())
+                };
+                if let Some(to) = to {
+                    self.move_session(from, to);
+                    self.sidebar_sel = to;
+                }
+                return;
+            }
             KeyCode::Up if shift => return self.scroll_by(1),
             KeyCode::Down if shift => return self.scroll_by(-1),
             KeyCode::Home if ctrl => return self.scroll = usize::MAX / 2,
@@ -2673,6 +2692,50 @@ impl App {
         self.save_config();
     }
 
+    /// Move chat `from` to position `to` (0-based); the open chat stays open.
+    fn move_session(&mut self, from: usize, to: usize) {
+        let n = self.sessions.len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        let cur_id = self.sessions[self.current].id.clone();
+        let s = self.sessions.remove(from);
+        self.sessions.insert(to, s);
+        self.current = self
+            .sessions
+            .iter()
+            .position(|s| s.id == cur_id)
+            .unwrap_or(0);
+        self.cfg.session_order = self.sessions.iter().map(|s| s.id.clone()).collect();
+        self.save_config();
+    }
+
+    fn move_command(&mut self, arg: &str) {
+        let n = self.sessions.len();
+        let Ok(to) = arg.trim().parse::<usize>() else {
+            return self.error(format!(
+                "usage: /move <1–{n}> — moves this chat to that number"
+            ));
+        };
+        if !(1..=n).contains(&to) {
+            return self.error(format!("there are {n} chats; pick 1–{n}"));
+        }
+        let name = self.cur().name.clone();
+        self.move_session(self.current, to - 1);
+        self.sidebar_sel = self.current;
+        self.set_flash(format!("#{name} is now chat {to}"));
+    }
+
+    fn go_command(&mut self, arg: &str) {
+        match crate::session::find_session(&self.sessions, arg) {
+            Ok(i) => {
+                self.switch_session(i);
+                self.sidebar_sel = i;
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
     fn cycle_session(&mut self, delta: isize) {
         let n = self.sessions.len() as isize;
         let i = (self.current as isize + delta).rem_euclid(n) as usize;
@@ -2865,6 +2928,8 @@ impl App {
             "new" | "join" | "j" => {
                 self.new_session((!arg.is_empty()).then(|| arg.to_string()));
             }
+            "move" | "mv" => self.move_command(arg),
+            "go" | "g" => self.go_command(arg),
             "rename" | "topic" => {
                 if arg.is_empty() {
                     self.open_rename();
@@ -3824,6 +3889,45 @@ mod tests {
         assert!(app.modal.is_none() && last_tool(&app).contains("read mode"));
         let server = app.cfg.server.clone();
         app.backend.shutdown(&server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chats_move_and_keep_their_order() {
+        let root = std::env::temp_dir().join(format!("ck-move-{}", std::process::id()));
+        let (mut app, _) = demo_app(&root);
+        app.sessions = (1..=12).map(|i| Session::new(format!("c{i}"))).collect();
+        app.switch_session(11);
+        let names =
+            |app: &App| -> Vec<String> { app.sessions.iter().map(|s| s.name.clone()).collect() };
+        // /move takes the open chat to a number; it stays open.
+        app.run_command("move 2");
+        assert_eq!(names(&app)[..3], ["c1", "c12", "c2"]);
+        assert_eq!(app.cur().name, "c12");
+        assert_eq!(app.current, 1);
+        // Shift+Up/Down in the sidebar moves the selected chat.
+        app.focus = Focus::Sidebar;
+        app.sidebar_sel = 1;
+        app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(names(&app)[..2], ["c12", "c1"]);
+        assert_eq!(app.sidebar_sel, 0);
+        app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(names(&app)[0], "c12", "can't move above the top");
+        // /go by number or name; Alt+0 is chat 10.
+        app.run_command("go 5");
+        assert_eq!(app.cur().name, "c4");
+        app.run_command("go #c9");
+        assert_eq!(app.cur().name, "c9");
+        app.on_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::ALT));
+        assert_eq!(app.current, 9);
+        // The order is saved and applied on the next start.
+        let mut reloaded: Vec<Session> = app.sessions.clone();
+        reloaded.sort_by_key(|s| s.name.trim_start_matches('c').parse::<u32>().unwrap());
+        crate::session::apply_order(&mut reloaded, &app.cfg.session_order);
+        assert_eq!(
+            names(&app),
+            reloaded.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

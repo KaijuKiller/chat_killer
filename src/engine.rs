@@ -653,7 +653,11 @@ fn format_prompt(model: &LlamaModel, msgs: &[ChatMsg], thinking: &str) -> Result
     let pairs: Vec<(&str, &str)> = msgs.iter().map(|m| (m.role, m.content.as_str())).collect();
     let jinja = thinking_attempts(thinking)
         .into_iter()
-        .find_map(|(on, effort)| model.apply_chat_template_jinja(&pairs, true, on, effort).ok());
+        .find_map(|(on, effort)| {
+            model
+                .apply_chat_template_jinja(&pairs, true, on, effort)
+                .ok()
+        });
     if let Some(chat) = jinja {
         let mut stops = chat.stops;
         if let Some(end) = jinja_turn_end(model) {
@@ -715,7 +719,11 @@ fn thinking_attempts(thinking: &str) -> Vec<(Option<bool>, Option<&'static str>)
     } else if let Some(want) = EFFORT_LADDER.iter().position(|e| *e == thinking) {
         let mut order: Vec<usize> = (0..EFFORT_LADDER.len()).collect();
         order.sort_by_key(|&i| (want.abs_diff(i), std::cmp::Reverse(i)));
-        v.extend(order.into_iter().map(|i| (Some(true), Some(EFFORT_LADDER[i]))));
+        v.extend(
+            order
+                .into_iter()
+                .map(|i| (Some(true), Some(EFFORT_LADDER[i]))),
+        );
     }
     v.push((None, None));
     v
@@ -1187,9 +1195,8 @@ mod tests {
 
     #[test]
     fn thinking_levels_fall_back_to_the_nearest() {
-        let efforts = |t| -> Vec<Option<&str>> {
-            thinking_attempts(t).into_iter().map(|(_, e)| e).collect()
-        };
+        let efforts =
+            |t| -> Vec<Option<&str>> { thinking_attempts(t).into_iter().map(|(_, e)| e).collect() };
         assert_eq!(thinking_attempts(""), vec![(None, None)]);
         assert_eq!(
             thinking_attempts("off"),
@@ -1201,10 +1208,22 @@ mod tests {
             ]
         );
         // Ties go to the higher level; the template default comes last.
-        assert_eq!(efforts("medium")[..3], [Some("medium"), Some("high"), Some("low")]);
-        assert_eq!(efforts("max")[..3], [Some("max"), Some("xhigh"), Some("high")]);
+        assert_eq!(
+            efforts("medium")[..3],
+            [Some("medium"), Some("high"), Some("low")]
+        );
+        assert_eq!(
+            efforts("max")[..3],
+            [Some("max"), Some("xhigh"), Some("high")]
+        );
         assert_eq!(efforts("low").last(), Some(&None));
-        assert!(thinking_attempts("low").iter().rev().skip(1).all(|a| a.0 == Some(true)));
+        assert!(
+            thinking_attempts("low")
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|a| a.0 == Some(true))
+        );
         assert_eq!(kv_cache_type("q8_0"), KvCacheType::Q8_0);
         assert_eq!(kv_cache_type("bogus"), KvCacheType::F16);
     }

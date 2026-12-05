@@ -171,6 +171,10 @@ pub struct Config {
     pub server: ServerSettings,
     pub models: BTreeMap<String, SavedModel>,
     pub last_session: Option<String>,
+    /// Chat ids in sidebar order, once the user has reordered chats.
+    /// Chats not listed follow, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub session_order: Vec<String>,
 }
 
 impl Config {
