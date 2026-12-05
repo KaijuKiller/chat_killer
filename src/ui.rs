@@ -55,11 +55,44 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     .areas(area);
 
     draw_topic(f, app, top);
-    let chat_area = if app.sidebar_shown(area.width) {
+    let sidebar = app.sidebar_shown(area.width);
+    let place = panel_place(app, middle, sidebar);
+    let sections = place.map(|_| agent_sections(app));
+    // The bottom strip spans the whole width, under the sidebar and chat.
+    let middle = match (place, &sections) {
+        (Some(PanelPlace::Bottom), Some(secs)) => {
+            let h = bottom_height(secs).min(middle.height / 2);
+            let [rest, strip] =
+                Layout::vertical([Constraint::Min(1), Constraint::Length(h)]).areas(middle);
+            draw_panel_bottom(f, strip, secs);
+            rest
+        }
+        _ => middle,
+    };
+    let middle = match (place, &sections) {
+        (Some(PanelPlace::Right), Some(secs)) => {
+            let w = (area.width * 22 / 100).clamp(30, 44);
+            let [rest, panel] =
+                Layout::horizontal([Constraint::Min(1), Constraint::Length(w)]).areas(middle);
+            let block = Block::new()
+                .borders(Borders::LEFT)
+                .border_style(s(th().mid));
+            let inner = block.inner(panel);
+            f.render_widget(block, panel);
+            draw_sections(f, inner, secs);
+            rest
+        }
+        _ => middle,
+    };
+    let chat_area = if sidebar {
         let w = (area.width * 22 / 100).clamp(18, 34).min(area.width / 2);
         let [sb, chat] =
             Layout::horizontal([Constraint::Length(w), Constraint::Min(1)]).areas(middle);
-        draw_sidebar(f, app, sb);
+        let stacked = match (place, &sections) {
+            (Some(PanelPlace::Stacked), Some(secs)) => Some(secs.as_slice()),
+            _ => None,
+        };
+        draw_sidebar(f, app, sb, stacked);
         chat
     } else {
         app.hit.sessions = Rect::default();
@@ -227,7 +260,349 @@ fn header(title: &str, active: bool, width: u16) -> Paragraph<'static> {
     Paragraph::new(Line::from(format!("{text}{}", " ".repeat(pad)))).style(style)
 }
 
-fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
+// ---------------------------------------------------------------- agent panel
+
+/// Where the agent panel is drawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PanelPlace {
+    Right,
+    Stacked,
+    Bottom,
+}
+
+/// Where the agent panel goes for this chat and window, if anywhere. A
+/// placement that doesn't fit falls back to the automatic choice: right on
+/// wide windows, else below the chat, else under the sessions.
+pub fn panel_place(app: &App, middle: Rect, sidebar: bool) -> Option<PanelPlace> {
+    if !cfg!(feature = "agent") || !app.agent_panel_visible || !app.cur().is_agent() {
+        return None;
+    }
+    let (w, h) = (middle.width, middle.height);
+    let fits = |p: PanelPlace| match p {
+        PanelPlace::Right => w >= 90,
+        PanelPlace::Bottom => h >= 20,
+        PanelPlace::Stacked => sidebar && h >= 20,
+    };
+    let chosen = match app.cfg.server.agent_panel.as_str() {
+        "right" => Some(PanelPlace::Right),
+        "stacked" => Some(PanelPlace::Stacked),
+        "bottom" => Some(PanelPlace::Bottom),
+        _ => None,
+    };
+    if let Some(p) = chosen.filter(|&p| fits(p)) {
+        return Some(p);
+    }
+    if w >= 140 {
+        return Some(PanelPlace::Right);
+    }
+    [PanelPlace::Bottom, PanelPlace::Stacked]
+        .into_iter()
+        .find(|&p| fits(p))
+}
+
+/// One part of the agent panel: a header (with a note on its right) and lines.
+pub struct Section {
+    title: &'static str,
+    tag: String,
+    lines: Vec<Line<'static>>,
+}
+
+/// "27.9k" style token counts.
+fn fmt_tokens(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1000..=999_999 => format!("{:.1}k", n as f64 / 1000.0).replace(".0k", "k"),
+        _ => format!("{:.1}M", n as f64 / 1_000_000.0).replace(".0M", "M"),
+    }
+}
+
+/// A path with the home folder shown as ~.
+fn tilde(p: &std::path::Path) -> String {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    match home.and_then(|h| p.strip_prefix(&h).ok().map(|r| r.to_path_buf())) {
+        Some(r) if r.as_os_str().is_empty() => "~".into(),
+        Some(r) => format!("~/{}", r.display()),
+        None => p.display().to_string(),
+    }
+}
+
+/// The agent panel's sections for the open (agent) chat.
+pub fn agent_sections(app: &mut App) -> Vec<Section> {
+    let Some(ag) = app.cur().agent.clone() else {
+        return Vec::new();
+    };
+    let green = Color::Indexed(114);
+    let sid = app.cur().id.clone();
+
+    // AGENT: where it works and what it may do.
+    let mut agent = vec![
+        Line::styled(tilde(&ag.workspace), s(WHITE)),
+        Line::from(vec![
+            Span::styled("mode ", s(DIM)),
+            Span::styled(
+                ag.mode.name().to_string(),
+                Style::new().fg(WHITE).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" · sandbox ", s(DIM)),
+            if ag.sandbox {
+                Span::styled("on", s(green))
+            } else {
+                Span::styled(
+                    "OFF",
+                    Style::new().fg(th().bright).add_modifier(Modifier::BOLD),
+                )
+            },
+        ]),
+    ];
+    if ag.sandbox {
+        let names = if ag.toolchains {
+            app.toolchain_names
+                .get_or_insert_with(|| {
+                    #[cfg(feature = "agent")]
+                    {
+                        crate::agent::home_dir()
+                            .map(|h| crate::agent::find_toolchains(&h).names(&h))
+                            .unwrap_or_default()
+                    }
+                    #[cfg(not(feature = "agent"))]
+                    Vec::new()
+                })
+                .join(", ")
+        } else {
+            String::new()
+        };
+        agent.push(Line::from(vec![
+            Span::styled("tools: ", s(DIM)),
+            if names.is_empty() {
+                Span::styled("system only", s(FG))
+            } else {
+                Span::styled(names, s(FG))
+            },
+        ]));
+    }
+    if ag.ask {
+        agent.push(Line::styled("asks before every tool", s(DIM)));
+    }
+
+    // CONTEXT: how full the context window is, and what's happening.
+    let mut context = Vec::new();
+    match app.usage.get(&sid) {
+        Some(&(used, size)) if size > 0 => {
+            let frac = (used as f64 / size as f64).clamp(0.0, 1.0);
+            let bar_w = 10usize;
+            let full = ((frac * bar_w as f64).round() as usize).min(bar_w);
+            let color = if frac >= 0.85 {
+                th().bright
+            } else {
+                th().accent
+            };
+            context.push(Line::from(vec![
+                Span::styled("█".repeat(full), s(color)),
+                Span::styled("░".repeat(bar_w - full), s(th().mid)),
+                Span::styled(
+                    format!(" {} / {}", fmt_tokens(used), fmt_tokens(size)),
+                    s(WHITE),
+                ),
+            ]));
+        }
+        Some(&(used, _)) => context.push(Line::styled(
+            format!("{} tokens", fmt_tokens(used)),
+            s(WHITE),
+        )),
+        None => context.push(Line::styled("measured after the next reply", s(DIM))),
+    }
+    let generating = app.generation.as_ref().filter(|g| g.session_id == sid);
+    let wait = app.agent_wait.as_ref().filter(|w| w.session_id == sid);
+    let step = generating
+        .map(|g| g.agent_step)
+        .or(wait.map(|w| w.step))
+        .filter(|&n| n > 0);
+    let mut activity = Vec::new();
+    if let Some(n) = step {
+        activity.push(Span::styled(format!("step {n}/{}", ag.max_steps), s(WHITE)));
+    }
+    let doing = if let Some(w) = wait {
+        Some(if w.approving {
+            format!("approve {}?", w.tool)
+        } else {
+            format!("running {}", w.tool)
+        })
+    } else {
+        generating.map(|g| {
+            if g.tokens == 0 {
+                format!("thinking {}s", g.started.elapsed().as_secs())
+            } else {
+                format!("writing · {} tok", g.tokens)
+            }
+        })
+    };
+    if let Some(d) = doing {
+        if !activity.is_empty() {
+            activity.push(Span::styled(" · ", s(DIM)));
+        }
+        activity.push(Span::styled(d, s(WHITE)));
+    }
+    if activity.is_empty() {
+        activity.push(Span::styled(
+            format!("idle · up to {} steps", ag.max_steps),
+            s(DIM),
+        ));
+    }
+    context.push(Line::from(activity));
+
+    // CHANGES: the files changed in this chat, newest first.
+    let undo = &app.cur().undo;
+    let mut changes = Vec::new();
+    const SHOWN: usize = 5;
+    for e in undo.iter().rev().take(SHOWN) {
+        // "edit_file src/main.rs (+3 -1)" → "src/main.rs (+3 -1)"
+        let what = match e.desc.split_once(' ') {
+            Some((tool, rest)) if tool.contains('_') => rest,
+            _ => e.desc.as_str(),
+        };
+        changes.push(Line::from(vec![
+            Span::styled("✎ ", s(th().accent)),
+            Span::styled(what.to_string(), s(FG)),
+        ]));
+    }
+    if undo.len() > SHOWN {
+        changes.push(Line::styled(
+            format!("… {} earlier (/changes)", undo.len() - SHOWN),
+            s(DIM),
+        ));
+    }
+    changes.push(Line::styled(
+        if undo.is_empty() {
+            "none yet"
+        } else {
+            "/undo takes it back"
+        },
+        s(DIM),
+    ));
+
+    vec![
+        Section {
+            title: "AGENT",
+            tag: String::new(),
+            lines: agent,
+        },
+        Section {
+            title: "CONTEXT",
+            tag: String::new(),
+            lines: context,
+        },
+        Section {
+            title: "CHANGES",
+            tag: if undo.is_empty() {
+                String::new()
+            } else {
+                undo.len().to_string()
+            },
+            lines: changes,
+        },
+    ]
+}
+
+fn section_header(title: &str, tag: &str, width: u16) -> Paragraph<'static> {
+    let left = format!(" {title}");
+    let right = if tag.is_empty() {
+        String::new()
+    } else {
+        format!("{tag} ")
+    };
+    let pad = (width as usize).saturating_sub(str_width(&left) + str_width(&right));
+    Paragraph::new(Line::from(format!("{left}{}{right}", " ".repeat(pad)))).style(
+        Style::new()
+            .bg(th().dark)
+            .fg(th().bright)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+/// A line cut to `width` columns, ending in "…" when something was cut.
+fn clip_line(line: &Line<'static>, width: usize) -> Line<'static> {
+    let total: usize = line.spans.iter().map(|sp| str_width(&sp.content)).sum();
+    if total <= width || width == 0 {
+        return line.clone();
+    }
+    let mut left = width - 1;
+    let mut spans = Vec::new();
+    for sp in &line.spans {
+        if left == 0 {
+            break;
+        }
+        let text = truncate(&sp.content, left);
+        let text = text.trim_end_matches('…').to_string();
+        left = left.saturating_sub(str_width(&text));
+        spans.push(Span::styled(text, sp.style));
+    }
+    spans.push(Span::styled("…", s(DIM)));
+    Line::from(spans)
+}
+
+/// Lines a section needs: header, its lines, a blank line after.
+fn section_height(sec: &Section) -> u16 {
+    sec.lines.len() as u16 + 2
+}
+
+/// Draw sections one under another; what doesn't fit is cut off.
+fn draw_sections(f: &mut Frame, area: Rect, secs: &[Section]) {
+    let mut y = area.y;
+    let bottom = area.y + area.height;
+    for sec in secs {
+        if y >= bottom {
+            break;
+        }
+        f.render_widget(
+            section_header(sec.title, &sec.tag, area.width),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        y += 1;
+        for line in &sec.lines {
+            if y >= bottom {
+                break;
+            }
+            let w = area.width.saturating_sub(1);
+            f.render_widget(
+                Paragraph::new(clip_line(line, w as usize)),
+                Rect::new(area.x + 1, y, w, 1),
+            );
+            y += 1;
+        }
+        y += 1;
+    }
+}
+
+/// Height of the bottom strip: the AGENT column, or CONTEXT over CHANGES.
+fn bottom_height(secs: &[Section]) -> u16 {
+    let col = |a: &[Section]| a.iter().map(section_height).sum::<u16>();
+    let (left, right) = secs.split_at(1.min(secs.len()));
+    // +1 for the top border, -1 for the last blank line.
+    col(left).max(col(right)).clamp(4, 14)
+}
+
+/// The panel as a strip under the chat: AGENT | CONTEXT over CHANGES.
+fn draw_panel_bottom(f: &mut Frame, area: Rect, secs: &[Section]) {
+    let block = Block::new().borders(Borders::TOP).border_style(s(th().mid));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let (left, right) = secs.split_at(1.min(secs.len()));
+    let [a, b] =
+        Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(inner);
+    draw_sections(
+        f,
+        Rect::new(a.x, a.y, a.width.saturating_sub(1), a.height),
+        left,
+    );
+    let sep = Block::new()
+        .borders(Borders::LEFT)
+        .border_style(s(th().mid));
+    let b_inner = sep.inner(b);
+    f.render_widget(sep, b);
+    draw_sections(f, b_inner, right);
+}
+
+fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect, stacked: Option<&[Section]>) {
     let block = Block::new()
         .borders(Borders::RIGHT)
         .border_style(s(th().mid));
@@ -237,13 +612,32 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let n_sessions = app.sessions.len();
     let n_models = app.cfg.models.len();
     let models_h = ((n_models.max(1) as u16) + 1).min((inner.height / 3).max(2));
-    let [sess_area, gap, models_area] = Layout::vertical([
-        Constraint::Min(2),
-        Constraint::Length(1),
-        Constraint::Length(models_h),
-    ])
-    .areas(inner);
-    let _ = gap;
+    let (sess_area, models_area) = if let Some(secs) = stacked {
+        // Sessions, then the agent panel, then the models.
+        let panel_h: u16 = secs.iter().map(section_height).sum();
+        let sess_h = (n_sessions as u16 + 1).clamp(2, (inner.height / 3).max(2));
+        let [sess, gap, panel, models] = Layout::vertical([
+            Constraint::Length(sess_h),
+            Constraint::Length(1),
+            Constraint::Max(panel_h),
+            Constraint::Min(models_h),
+        ])
+        .areas(inner);
+        let _ = gap;
+        draw_sections(f, panel, secs);
+        let [_, models] =
+            Layout::vertical([Constraint::Min(0), Constraint::Length(models_h)]).areas(models);
+        (sess, models)
+    } else {
+        let [sess, gap, models] = Layout::vertical([
+            Constraint::Min(2),
+            Constraint::Length(1),
+            Constraint::Length(models_h),
+        ])
+        .areas(inner);
+        let _ = gap;
+        (sess, models)
+    };
     let w = inner.width as usize;
 
     // Sessions
@@ -1395,6 +1789,10 @@ const AGENT_HELP: &[(&str, &str)] = &[
         "y allow · a always · n deny · ↑↓ PgUp/PgDn scroll the diff",
     ),
     ("Esc", "stop the agent (also kills a running command)"),
+    (
+        "Ctrl+T",
+        "hide / show the agent panel (placement: Settings, F2)",
+    ),
 ];
 
 fn draw_help(f: &mut Frame, scroll: u16, area: Rect) {

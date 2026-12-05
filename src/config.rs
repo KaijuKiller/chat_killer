@@ -72,7 +72,13 @@ pub struct ServerSettings {
     pub ollama_autostart: bool,
     pub ollama_bin: String,
     pub mouse: bool,
+    /// Where the agent panel goes: "auto", "right", "stacked" (under the
+    /// sessions) or "bottom".
+    pub agent_panel: String,
 }
+
+/// The agent panel placements.
+pub const AGENT_PANELS: [&str; 4] = ["auto", "right", "stacked", "bottom"];
 
 impl Default for ServerSettings {
     fn default() -> Self {
@@ -90,6 +96,7 @@ impl Default for ServerSettings {
             ollama_autostart: true,
             ollama_bin: "ollama".into(),
             mouse: true,
+            agent_panel: "auto".into(),
         }
     }
 }

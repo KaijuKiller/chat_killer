@@ -581,7 +581,7 @@ pub fn settings_fields(s: &ServerSettings, gpus: &[GpuInfo], locked: bool) -> Ve
             "Unload the model first (/unload) — the GPU can't change while a model is loaded",
         );
     }
-    vec![
+    let mut fields = vec![
         Field::new(
             "nick",
             "Your nick",
@@ -647,7 +647,31 @@ pub fn settings_fields(s: &ServerSettings, gpus: &[GpuInfo], locked: bool) -> Ve
             Kind::Bool,
             "Click, scroll, drag to highlight and copy. Off = use your terminal's own selection.",
         ),
-    ]
+    ];
+    if cfg!(feature = "agent") {
+        fields.push(Field::new(
+            "agent_panel",
+            "Agent panel",
+            &s.agent_panel,
+            Kind::Choice(
+                crate::config::AGENT_PANELS
+                    .iter()
+                    .map(|p| (p.to_string(), agent_panel_label(p).to_string()))
+                    .collect(),
+            ),
+            "Where agent chats show their workspace, context use and changes. Ctrl+T hides or shows it.",
+        ));
+    }
+    fields
+}
+
+fn agent_panel_label(p: &str) -> &'static str {
+    match p {
+        "right" => "right of the chat",
+        "stacked" => "under the sessions",
+        "bottom" => "below the chat",
+        _ => "automatic (right if wide, else below)",
+    }
 }
 
 pub fn settings_from(f: &Form) -> ServerSettings {
@@ -675,5 +699,9 @@ pub fn settings_from(f: &Form) -> ServerSettings {
             }
         },
         mouse: f.bool("mouse"),
+        agent_panel: match f.get("agent_panel") {
+            "" => "auto".into(),
+            p => p.to_string(),
+        },
     }
 }

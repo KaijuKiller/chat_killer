@@ -622,6 +622,11 @@ fn serve(
             gen_id,
             ev,
         );
+        let _ = ev.send(BackendEvent::Usage {
+            gen_id,
+            used: cached.len() as u64,
+            size: u64::from(ctx.n_ctx()),
+        });
         let error = if cancel.load(Ordering::Relaxed) {
             None
         } else {
@@ -1038,6 +1043,11 @@ fn generate(
         cached.extend_from_slice(&tokens[pos..end]);
         pos = end;
     }
+    let _ = ev.send(BackendEvent::Usage {
+        gen_id,
+        used: tokens.len() as u64,
+        size: n_ctx as u64,
+    });
 
     let grammar = match &opts.grammar {
         None => None,

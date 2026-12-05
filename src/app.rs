@@ -15,7 +15,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::ListState;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -238,6 +238,13 @@ pub struct App {
     pub pull: Option<Pull>,
     pub flash: Option<(String, Instant)>,
     pub sidebar_visible: bool,
+    /// Agent chats: show the agent panel (Ctrl+T).
+    pub agent_panel_visible: bool,
+    /// Context use per chat id, from the last reply: (tokens used, window
+    /// size; 0 = unknown).
+    pub usage: HashMap<String, (u64, u64)>,
+    /// Toolchain names found in the home folder, for the agent panel.
+    pub toolchain_names: Option<Vec<String>>,
     pub hit: HitAreas,
     pub should_quit: bool,
     pub mouse_changed: bool,
@@ -319,6 +326,9 @@ impl App {
             pull: None,
             flash: None,
             sidebar_visible: true,
+            agent_panel_visible: true,
+            usage: HashMap::new(),
+            toolchain_names: None,
             hit: HitAreas::default(),
             should_quit: false,
             mouse_changed: false,
@@ -511,6 +521,11 @@ impl App {
                     .and_then(|s| s.messages.get_mut(mi))
                 {
                     m.content.push_str(&util::sanitize(&text));
+                }
+            }
+            BackendEvent::Usage { gen_id, used, size } => {
+                if let Some(g) = self.generation.as_ref().filter(|g| g.id == gen_id) {
+                    self.usage.insert(g.session_id.clone(), (used, size));
                 }
             }
             BackendEvent::GenDone { gen_id, error } => {
@@ -774,6 +789,10 @@ impl App {
                 return;
             }
             KeyCode::Char('n') if ctrl => return self.new_session(None),
+            KeyCode::Char('t') if ctrl && cfg!(feature = "agent") => {
+                self.agent_panel_visible = !self.agent_panel_visible;
+                return;
+            }
             KeyCode::Char('x') if ctrl => return self.cycle_session(1),
             KeyCode::Up if alt => return self.cycle_session(-1),
             KeyCode::Down if alt => return self.cycle_session(1),
@@ -3707,6 +3726,30 @@ mod tests {
                 page("chat_killer-agent", &screen_html(&mut app, 124, 34)),
             )
             .unwrap();
+
+            // The agent panel in each placement, after the edit was made.
+            app.modal = None;
+            app.usage
+                .insert(app.sessions[3].id.clone(), (27_900, 32_768));
+            app.sessions[3].undo.push(crate::session::UndoEntry {
+                path: ws.join("src/main.rs"),
+                backup: None,
+                written: 0,
+                desc: "edit_file src/main.rs (+5 -1)".into(),
+                ts: at(1),
+            });
+            for (name, place, w, h) in [
+                ("panel-right", "right", 170, 40),
+                ("panel-stacked", "stacked", 120, 40),
+                ("panel-bottom", "bottom", 110, 44),
+            ] {
+                app.cfg.server.agent_panel = place.into();
+                std::fs::write(
+                    format!("{dir}/{name}.html"),
+                    page("chat_killer-agent", &screen_html(&mut app, w, h)),
+                )
+                .unwrap();
+            }
         }
         let server = app.cfg.server.clone();
         app.backend.shutdown(&server);
@@ -3928,6 +3971,66 @@ mod tests {
             names(&app),
             reloaded.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn agent_panel_placement() {
+        use crate::ui::{PanelPlace, panel_place};
+        let root = std::env::temp_dir().join(format!("ck-panel-{}", std::process::id()));
+        let (mut app, _) = demo_app(&root);
+        let r = |w, h| Rect::new(0, 0, w, h);
+        assert_eq!(
+            panel_place(&app, r(200, 50), true),
+            None,
+            "not an agent chat"
+        );
+        let ws = root.clone();
+        app.sessions[app.current].agent = Some(AgentSettings::new(ws));
+        // Automatic: right when wide, else below, else under the sessions.
+        assert_eq!(panel_place(&app, r(150, 30), true), Some(PanelPlace::Right));
+        assert_eq!(
+            panel_place(&app, r(110, 40), true),
+            Some(PanelPlace::Bottom)
+        );
+        assert_eq!(panel_place(&app, r(110, 15), true), None);
+        // A chosen placement is used when it fits, else the automatic one.
+        app.cfg.server.agent_panel = "stacked".into();
+        assert_eq!(
+            panel_place(&app, r(150, 30), true),
+            Some(PanelPlace::Stacked)
+        );
+        assert_eq!(
+            panel_place(&app, r(150, 30), false),
+            Some(PanelPlace::Right)
+        );
+        app.cfg.server.agent_panel = "bottom".into();
+        assert_eq!(
+            panel_place(&app, r(200, 30), true),
+            Some(PanelPlace::Bottom)
+        );
+        // Ctrl+T hides and shows it.
+        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!(panel_place(&app, r(200, 30), true), None);
+        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        // The context meter shows the last reply's usage.
+        app.cfg.server.agent_panel = "right".into();
+        app.usage.insert(app.cur().id.clone(), (1500, 4096));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(150, 30)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        for want in ["AGENT", "CONTEXT", "1.5k / 4.1k", "CHANGES", "none yet"] {
+            assert!(text.contains(want), "panel lacks {want:?}");
+        }
+        let server = app.cfg.server.clone();
+        app.backend.shutdown(&server);
         let _ = std::fs::remove_dir_all(&root);
     }
 
