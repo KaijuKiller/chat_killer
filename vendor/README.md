@@ -29,7 +29,8 @@ Every change is marked with a "chat_killer" comment.
   - `common_fit_params` takes a list of model paths in the newer llama.cpp
   - new: `llama_rs_chat_format_jinja`, which formats a conversation with the model's own
     Jinja chat template (llama.cpp's `common_chat_templates_apply`) and returns its stop
-    strings, thinking tags and structural tokens
+    strings, thinking tags and structural tokens; it also passes the Thinking setting on as
+    `enable_thinking` and `reasoning_effort`
 - `build.rs`: compiles `wrapper_compat.cpp`. It also replaces stale hard links left by earlier
   builds instead of failing with "AlreadyExists".
 

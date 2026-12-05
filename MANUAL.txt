@@ -824,10 +824,22 @@ CREATING
 
 SWITCHING
     Alt+1 ... Alt+9         jump to session 1-9 (Alt+0 = session 10)
+    /go <number or name>    jump to any session: "/go 12", "/go research",
+                            or the start of a name if only one session
+                            starts that way ("/go res")
     Alt+Up / Alt+Down       previous / next session
     Ctrl+X                  next session (for terminals without Alt)
     Sidebar + Enter         open the selected session
     Mouse click             click a session in the sidebar
+
+REORDERING
+  Every session has a number: its place in the sidebar. To keep your
+  favourite sessions on Alt+1 ... Alt+0, move them up the list:
+    /move <number>          make the current session that number; the
+                            others move down to make room (/mv works too)
+    Shift+Up / Shift+Down   in the sidebar: move the selected session up
+                            or down one place
+  The order is remembered. New sessions go to the end of the list.
 
 RENAMING
     /rename <name>          rename the current session (/topic works too)
@@ -953,8 +965,8 @@ The sidebar has two lists.
 
 SESSIONS
   Each row shows:
-    * a number 1-9, then 0 for the tenth session (the Alt+number
-      shortcut),
+    * its number (Alt+1 ... Alt+9 and Alt+0 jump to the first ten, /go
+      to any; /move or Shift+Up/Down changes it, see section 9),
     * "#", or a spinner while a reply is being written into that session,
     * the session name (bold red for the current session),
     * on the right, the number of chat messages (yours and the model's).
@@ -982,6 +994,7 @@ SESSIONS and then on into MODELS as one continuous list.
     e or p             on a model: edit its saved parameters without
                        loading it
     r                  on a session: rename it
+    Shift+Up/Down      on a session: move it up / down the list
     n                  create a new session (asks for a name)
     d or Delete        on a session: delete it (asks first)
                        on a model:   forget its saved parameters (asks
@@ -1053,6 +1066,15 @@ parameter menu (section 12).
       On or off (Enter or Space toggles it). Takes effect immediately.
       Needed for highlighting and copying with the mouse (section 15).
       Default: on
+
+  Agent panel  (chat_killer-agent only)
+      Where agent chats show the agent panel (section 22): automatic,
+      right of the chat, under the sessions, or below the chat.
+      Automatic puts it on the right in wide windows (140 columns or
+      more), otherwise below the chat. A placement that doesn't fit the
+      window falls back to the automatic choice. Ctrl+T hides or shows
+      the panel.
+      Default: automatic
 
 APPLYING CHANGES
   * Settings are saved when you press Save (or Ctrl+S).
@@ -1150,6 +1172,41 @@ loaded; changing it on a loaded model reloads it automatically.
                                                  (about one per physical
                                                  core). [reload]
 
+  Thinking         model      model default,     How much a thinking
+                   default    off, low, medium,  model reasons before it
+                              high, max          answers (see below).
+
+  KV cache         f16        f16, q8_0, q4_0    How the context is kept
+                                                 in memory. q8_0 needs
+                                                 about half the memory of
+                                                 f16 and is nearly
+                                                 lossless; q4_0 about a
+                                                 quarter, with some loss.
+                                                 Built-in engine only.
+                                                 [reload]
+
+THINKING
+  Thinking models (Qwen 3 and 4, DeepSeek R1, gpt-oss, ...) reason before
+  they answer; the status bar says "thinking" meanwhile, and the
+  reasoning itself is not shown. Thinking sets how much:
+    model default  whatever the model's chat template does by default
+    off            no reasoning: faster answers, less careful ones
+    low ... max    a reasoning effort, passed to the model's own chat
+                   template
+  Models name their levels differently, and many have only some of them
+  (Qwen 4 has low, high and xhigh). A level the model doesn't have uses
+  the nearest one it has: on Qwen 4, medium becomes high and max becomes
+  xhigh. A model that doesn't reason ignores this setting. With Ollama,
+  only "off" is passed on.
+
+KV CACHE
+  The KV cache holds the context, and with a big context size it can
+  need as much memory as the model itself. q8_0 or q4_0 make it smaller,
+  so more of the model fits on the GPU (the automatic GPU layers account
+  for it). If the model or device can't use a smaller cache (some small
+  models, or GPUs without the needed support), the full-size f16 cache
+  is used and the "is ready" message says so.
+
 Invalid values (a letter where a number is needed, or a number out of
 range) are rejected with a red message naming the field and the allowed
 range.
@@ -1168,6 +1225,8 @@ How the values map to each backend:
   Context size     context window                 num_ctx (only if > 0)
   GPU layers       layers offloaded (if >= 0)     num_gpu (only if >= 0)
   CPU threads      threads (if > 0)               num_thread (only if > 0)
+  Thinking         chat template settings         think: false (off only)
+  KV cache         cache element type             (not passed)
 
 "If" / "only if" means that when the value is at its "default" setting,
 it is not applied, so the engine or Ollama uses its own default. With a
@@ -1189,13 +1248,15 @@ GLOBAL (work anywhere unless a dialog is open)
   F3      Ctrl+P           Parameters of the loaded model
   F4      Ctrl+O           Ollama model browser
   Ctrl+N                   New session
-  Alt+1 ... Alt+9, Alt+0   Jump to session 1-10
+  Alt+1 ... Alt+9, Alt+0   Jump to session 1-10 (/go for any)
   Alt+Up / Alt+Down        Previous / next session
   Ctrl+X                   Next session
   Ctrl+B                   Show / hide the sidebar
+  Ctrl+T                   Show / hide the agent panel (agent chats)
   Tab / Shift+Tab          Switch focus between input and sidebar
   PageUp / PageDown        Scroll the chat a page
-  Shift+Up / Shift+Down    Scroll the chat one line
+  Shift+Up / Shift+Down    Scroll the chat one line (in the sidebar:
+                           move the selected session)
   Ctrl+Home / Ctrl+End     Scroll to the top / bottom
   Esc                      Clear a text highlight; otherwise stop the
                            reply being written (and, in a multiplayer
@@ -1285,6 +1346,8 @@ SESSIONS
 
   /new [name]  | join | j    Create a session (automatic name if none).
   /rename [name] | topic     Rename the current session (asks if no name).
+  /go <number or name>       Jump to a session (also /g).
+  /move <number> | mv        Move the current session to that number.
   /delete | part | close     Delete the current session (asks first).
   /clear                     Delete all messages in the current session
                              (asks first).
@@ -1847,6 +1910,7 @@ Everything is broken and I want a fresh start
   HELP                   F1             SETTINGS       F2 / Ctrl+G
   MODEL PARAMS           F3 / Ctrl+P    OLLAMA         F4 / Ctrl+O
   NEW SESSION            Ctrl+N         SWITCH         Alt+1..9, Alt+Up/Down
+  GO TO SESSION          /go 12, /go name  REORDER     /move N, Shift+Up/Down
   SIDEBAR FOCUS          Tab            HIDE SIDEBAR   Ctrl+B
   SCROLL                 PgUp / PgDn, Shift+Up/Down, mouse wheel
   HIGHLIGHT & COPY       drag in chat   COPY MESSAGE   double-click
@@ -1856,6 +1920,7 @@ Everything is broken and I want a fresh start
   QUIT                   Ctrl+Q, /quit  (Ctrl+C with nothing highlighted)
   CHECK INSTALL          chat_killer --selftest model.gguf
   AGENT CHAT             /agent <folder>  (chat_killer-agent only, section 22)
+  AGENT PANEL            Ctrl+T hides / shows, F2 -> Agent panel places it
 
 
 ================================================================================
@@ -2136,6 +2201,28 @@ WHAT YOU SEE
 
   When the agent reaches its step limit, it stops and says so. Reply
   (e.g. "continue") to let it carry on, or raise the limit with /steps.
+
+THE AGENT PANEL
+
+  Agent chats have a panel with three parts:
+
+    AGENT    the workspace, the mode, whether the sandbox is on, and the
+             toolchains sandboxed commands can use ("system only" when
+             none from your home folder are mounted)
+    CONTEXT  how full the model's context window is, e.g.
+             "█████░░░░░ 14.2k / 32.8k", measured after each step, and
+             what the agent is doing: "step 3/20 · thinking 6s",
+             "running run_command", "approve edit_file?"
+    CHANGES  the files the agent changed in this chat, newest first,
+             with the number of lines added and removed. /undo takes the
+             newest back; /changes lists them all.
+
+  When the context bar turns bright red (85% or more), the conversation
+  is close to not fitting: start a new chat, or raise Context size (F3).
+
+  In wide windows the panel sits right of the chat; otherwise it is a
+  strip below the chat. It can also go under the session list. Choose in
+  Settings (F2) → Agent panel. Ctrl+T hides or shows it.
 
 APPROVALS
 

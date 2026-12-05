@@ -54,7 +54,13 @@ report anything that looks wrong.
   listed with its free memory. It's locked while a model is loaded; `/unload` first.
 - **A parameter menu opens every time you load a model.** Values are saved per model and
   filled in on the next load. The menu covers nickname, system prompt, temperature, top-p,
-  top-k, min-p, repeat penalty, max tokens, seed, context size, GPU layers and threads.
+  top-k, min-p, repeat penalty, max tokens, seed, context size, GPU layers, threads,
+  thinking and KV cache.
+- **Thinking control** for reasoning models (Qwen 3/4, DeepSeek R1, gpt-oss, ...): model default,
+  off, low, medium, high or max, passed to the model's own chat template. A level the model
+  doesn't have uses its nearest one.
+- **Smaller KV cache** (q8_0 or q4_0) for big contexts: about half or a quarter of the memory,
+  so more of the model fits on the GPU.
 - **Model nicknames.** Set one in the parameter menu, or with `/name Rosie` while the
   model is loaded. The nickname is saved with the model. It appears in the chat, top bar
   and sidebar in every session, and the model is told its name in its system prompt.
@@ -62,6 +68,8 @@ report anything that looks wrong.
   in Settings (F2) with a live preview, or use `/theme <name>`.
 - **Left sidebar** with the session list (each session is a saved chat log) and your saved
   models. Navigate with the keyboard or mouse. `/export` writes an irssi-style `.log` file.
+- **Numbered sessions.** Alt+1…9 and Alt+0 jump to the first ten, `/go 12` or `/go name` to
+  any. `/move N` (or Shift+↑/↓ in the sidebar) puts a session at the number you want.
 - **Responsive layout.** It redraws to fit on every resize. Messages rewrap with hanging
   indents, and the sidebar hides itself on narrow windows.
 - **Highlight and copy text.** Drag the mouse over the chat to highlight text, and
@@ -96,8 +104,13 @@ files in a folder you choose, and keeps going until the job is done. In a chat, 
   starts a `<tool_call>`, it can only write valid JSON for a real tool.
 - **You stay in control:** `/permissions ask` also asks before read-only tools, `/steps N`
   limits the steps per message, and Esc stops the agent.
+- **Agent panel:** the workspace, mode and sandbox, how full the context window is, the current
+  step, and the files changed. It sits right of the chat in wide windows and below it otherwise
+  (or under the sessions, set in Settings); Ctrl+T hides it.
+
+  ![The agent panel right of an agent chat: workspace, context use and the changed files](docs/screenshots/agent-panel.png)
 - **Installs next to chat_killer**, with its own single file and pacman package
-  (`chat_killer-agent-0.6.4-1-x86_64.pkg.tar.zst`). Both share your settings, models and chats;
+  (`chat_killer-agent-0.6.5-1-x86_64.pkg.tar.zst`). Both share your settings, models and chats;
   agent chats are marked `%`. The normal chat_killer contains no agent code at all.
 - **Works best with tool-trained models** (Qwen, Llama 3.1+, Mistral, Hermes) and a context of
   16384+ tokens. See MANUAL.txt section 22.
@@ -184,9 +197,10 @@ Six colour themes, switched in Settings (F2) or with `/theme`:
 | F2 / Ctrl+G | settings & colour theme |
 | F3 / Ctrl+P | parameters of loaded model |
 | F4 / Ctrl+O | Ollama browser (Enter load, p pull, r refresh) |
-| Alt+1…9, Alt+↑/↓, Ctrl+X | switch session |
+| Alt+1…9, Alt+0, Alt+↑/↓, Ctrl+X | switch session (`/go` for any) |
 | Ctrl+N | new session |
 | Ctrl+B | toggle sidebar |
+| Ctrl+T | toggle the agent panel (agent build) |
 | PgUp/PgDn, Shift+↑/↓, wheel | scroll |
 | drag / double-click | highlight & copy / copy a message |
 | Ctrl+Y | copy last reply |
