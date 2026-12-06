@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=chat_killer-agent
+GenericName=Local LLM Coding Agent
+Comment=chat_killer with agent chats: local models that read and edit files in a workspace
+Exec=chat_killer-agent
+Icon=chat_killer-agent
+Terminal=true
+Categories=Development;ConsoleOnly;
+Keywords=llm;ai;agent;coding;chat;llama;gguf;ollama;offline;

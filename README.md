@@ -3,11 +3,12 @@
 An IRC-style terminal chat client for local LLMs. It is **one self-contained program**:
 llama.cpp is built in, so GGUF models run inside chat_killer itself, with no separate
 server to install or manage. It also works with **Ollama** models. The default colour
-theme, *crimson*, is red on black; five others are built in.
+theme, *entropy*, is red on black with square corners, matching Entropy_OS and tv_killer;
+five others are built in.
 
 ![chat_killer: an IRC-style chat with a local model, sessions and models in the sidebar](docs/screenshots/chat.png)
 
-*The crimson theme, with an example conversation. More screenshots below.*
+*The entropy theme, with an example conversation. More screenshots below.*
 
 **Platforms:** Linux, on x86_64 and aarch64 (64-bit ARM). macOS and Windows have never been
 built or tested, and the agent build and single-file version are Linux-only.
@@ -64,7 +65,7 @@ report anything that looks wrong.
 - **Model nicknames.** Set one in the parameter menu, or with `/name Rosie` while the
   model is loaded. The nickname is saved with the model. It appears in the chat, top bar
   and sidebar in every session, and the model is told its name in its system prompt.
-- **Colour themes**: crimson (default), emerald, cobalt, amber, amethyst and mono. Pick one
+- **Colour themes**: entropy (default), emerald, cobalt, amber, amethyst and mono. Pick one
   in Settings (F2) with a live preview, or use `/theme <name>`.
 - **Left sidebar** with the session list (each session is a saved chat log) and your saved
   models. Navigate with the keyboard or mouse. `/export` writes an irssi-style `.log` file.
@@ -135,12 +136,15 @@ chmod +x chat_killer-0.6.4-x86_64
 On first run it unpacks itself (about 60 MB) into `~/.cache/chat_killer/<version>/`, which
 takes about a second. Later runs start instantly. To run it as `chat_killer`, copy it somewhere
 on your PATH, e.g. `install -m755 chat_killer-0.6.4-x86_64 ~/.local/bin/chat_killer`.
+To add it to your applications menu (it opens in your terminal), run it once with
+`--install-desktop`; `--uninstall-desktop` takes it out again.
 
 **Arch Linux package**, installed with pacman:
 ```bash
 sudo pacman -U chat_killer-0.6.4-1-x86_64.pkg.tar.zst      # or ...-aarch64.pkg.tar.zst
 ```
-It installs into `/usr/lib/chat_killer/` (plus `/usr/bin/chat_killer` and the docs), with
+It installs into `/usr/lib/chat_killer/` (plus `/usr/bin/chat_killer`, the docs and an
+applications menu entry), with
 nothing unpacked at runtime. Remove it with `sudo pacman -R chat_killer`.
 
 **Requirements:** Linux with glibc 2.39 or newer (Arch, Manjaro, Ubuntu 24.04+, Fedora 40+,
@@ -185,7 +189,7 @@ files. The recipe that builds the package from source instead is `packaging/arch
 
 Six colour themes, switched in Settings (F2) or with `/theme`:
 
-![The six themes: crimson, emerald, cobalt, amber, amethyst and mono](docs/screenshots/themes.png)
+![The six themes: entropy, emerald, cobalt, amber, amethyst and mono](docs/screenshots/themes.png)
 
 ## Keys
 | Key | Action |

@@ -50,6 +50,8 @@ check() {
 package() {
   cd "$pkgname-$pkgver"
   install -Dm755 "target/release/$pkgname" -t "$pkgdir/usr/bin/"
+  install -Dm644 "packaging/desktop/$pkgname.desktop" -t "$pkgdir/usr/share/applications/"
+  install -Dm644 "packaging/desktop/$pkgname.svg" -t "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
   install -Dm644 README.md MANUAL.txt -t "$pkgdir/usr/share/doc/$pkgname/"
   install -Dm644 LICENSE THIRD-PARTY-NOTICES.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
 }

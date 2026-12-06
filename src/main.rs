@@ -9,6 +9,7 @@ mod app;
 mod backend;
 mod clipboard;
 mod config;
+mod desktop;
 mod editor;
 mod engine;
 mod form;
@@ -113,7 +114,8 @@ fn restore_terminal() {
 fn print_usage() {
     println!(
         "{} {} — IRC-style terminal chat for local LLMs (built-in llama.cpp engine, plus Ollama)\n\n\
-         USAGE:\n    {app} [model.gguf]\n    {app} --selftest <model.gguf>   check the engine without the interface\n\n\
+         USAGE:\n    {app} [model.gguf]\n    {app} --selftest <model.gguf>   check the engine without the interface\n    \
+         {app} --install-desktop           add it to your applications menu (--uninstall-desktop removes it)\n\n\
          Drag & drop or paste a .gguf file into the window to load it; F4 opens the Ollama browser.\n\
          Press F1 inside the app for all keys and commands.\n\n\
          Data directory: $CHAT_KILLER_HOME, else $XDG_DATA_HOME/chat_killer or ~/.local/share/chat_killer\n\
@@ -289,10 +291,31 @@ fn main() -> ExitCode {
     // that (incompatible) backend into this process. Only ours are used.
     // SAFETY: called first thing in main, before any other thread exists.
     unsafe { std::env::remove_var("GGML_BACKEND_PATH") };
+    theme::detect();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
         return ExitCode::SUCCESS;
+    }
+    for (flag, run) in [
+        (
+            "--install-desktop",
+            desktop::install as fn() -> Result<String, String>,
+        ),
+        ("--uninstall-desktop", desktop::uninstall),
+    ] {
+        if args.iter().any(|a| a == flag) {
+            return match run() {
+                Ok(msg) => {
+                    println!("{msg}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("{}: {e}", util::APP_NAME);
+                    ExitCode::FAILURE
+                }
+            };
+        }
     }
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!(

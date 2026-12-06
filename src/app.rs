@@ -3631,6 +3631,7 @@ mod tests {
         let Ok(dir) = std::env::var("CK_SCREEN_DIR") else {
             return;
         };
+        crate::theme::set_truecolor(true);
         let root = std::env::temp_dir().join(format!("ck-readme-{}", std::process::id()));
         let (mut app, inkling) = demo_app(&root);
         let mut main = chat_session("Inkling");
@@ -3673,7 +3674,7 @@ mod tests {
                 ));
             }
             grid.push_str("</div>");
-            crate::theme::set("crimson");
+            crate::theme::set("entropy");
             std::fs::write(format!("{dir}/themes.html"), page("themes", &grid)).unwrap();
         }
 

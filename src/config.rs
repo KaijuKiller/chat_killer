@@ -88,7 +88,7 @@ impl Default for ServerSettings {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "you".into()),
-            theme: "crimson".into(),
+            theme: "entropy".into(),
             gpu: "auto".into(),
             startup_timeout_secs: 180,
             ollama_url: "http://127.0.0.1:11434".into(),

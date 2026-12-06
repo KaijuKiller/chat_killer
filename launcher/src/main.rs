@@ -240,7 +240,12 @@ fn main() -> ExitCode {
     };
     let program = dir.join(&app);
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    let err = Command::new(&program).arg0(&app).args(args).exec();
+    // The program's own path is in the cache; --install-desktop needs this file's.
+    let err = Command::new(&program)
+        .arg0(&app)
+        .args(args)
+        .env("CHAT_KILLER_LAUNCHER", &exe)
+        .exec();
     eprintln!("{app}: cannot start {}: {err}", program.display());
     if err.kind() == std::io::ErrorKind::PermissionDenied {
         eprintln!(

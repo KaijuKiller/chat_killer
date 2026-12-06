@@ -50,8 +50,9 @@ chat_killer is a terminal program for chatting with large language models
 that run on your own computer. Its look and feel are modelled on classic
 IRC clients such as irssi: a topic bar at the top, a channel list on the
 left, timestamped "<nick> message" lines, a status bar, and a one-line input
-prompt at the bottom. The default colour theme, "crimson", is red on black;
-five other themes are built in.
+prompt at the bottom. The default colour theme, "entropy", is red on a warm
+near-black, the same palette as Entropy_OS and tv_killer; five other themes
+are built in. All frames have square corners.
 
 chat_killer is ONE SELF-CONTAINED PROGRAM. The llama.cpp inference engine
 is compiled into it, so there is no separate model server to install,
@@ -209,6 +210,16 @@ OPTION A: THE SINGLE FILE
   To unpack somewhere else, for example if your home folder is mounted
   "noexec", set CHAT_KILLER_CACHE_DIR to another folder.
 
+  To start it from your applications menu, run once:
+
+    ./chat_killer-0.6.4-x86_64 --install-desktop
+
+  This adds a menu entry and icon for you only, in
+  ~/.local/share/applications and ~/.local/share/icons, pointing at the
+  file where it is now. It opens in your default terminal. If you move
+  the file, run --install-desktop again from the new place;
+  --uninstall-desktop removes the entry and icon.
+
 OPTION B: THE ARCH LINUX PACKAGE
 
     sudo pacman -U chat_killer-0.6.4-1-x86_64.pkg.tar.zst
@@ -220,8 +231,13 @@ OPTION B: THE ARCH LINUX PACKAGE
                                       llama.cpp libraries
     /usr/share/doc/chat_killer/       this manual and the README
     /usr/share/licenses/chat_killer/  the license
+    /usr/share/applications/chat_killer.desktop
+                                      the applications menu entry
+    /usr/share/icons/hicolor/scalable/apps/chat_killer.svg
+                                      its icon
 
-  Nothing is unpacked at runtime. Remove it with:
+  The menu entry opens chat_killer in your default terminal. Nothing is
+  unpacked at runtime. Remove it with:
 
     sudo pacman -R chat_killer
 
@@ -308,6 +324,9 @@ BUILDING FROM SOURCE (OPTIONAL)
                                     revision built in, and exit.
     chat_killer --selftest <file>   Test the engine with a model, without
                                     the interface (section 3).
+    chat_killer --install-desktop   Add a menu entry and icon for this
+                                    file, for you only (section 3).
+    chat_killer --uninstall-desktop Remove them again.
 
 If you give a path that isn't an existing .gguf file, chat_killer prints
 an error and exits without starting the interface.
@@ -1031,7 +1050,7 @@ parameter menu (section 12).
       The interface's colours. Change it with Left/Right (or Enter or
       Space). The whole screen previews the theme immediately. Save
       keeps it; Esc or Cancel goes back to the theme you had.
-      Default: crimson
+      Default: entropy
 
   Load timeout (s)
       How long to wait for an Ollama model to load before giving up,
@@ -1083,10 +1102,12 @@ APPLYING CHANGES
 
 COLOUR THEMES
 
-  Every theme keeps the black background and changes the accent colours
-  (bars, borders, nicks, highlights and code blocks):
+  Every theme shares the same warm near-black background and text
+  colours and changes the accent colours (bars, borders, nicks,
+  highlights and code blocks):
 
-    crimson    red on black (the default and original look)
+    entropy    red on black, the Entropy_OS palette (the default;
+               "crimson", the old name, still works)
     emerald    green
     cobalt     blue
     amber      orange
@@ -1100,6 +1121,12 @@ COLOUR THEMES
 
   The theme is saved in config.json and used every time chat_killer
   starts.
+
+  The themes use 24-bit colour on terminals that announce it
+  (COLORTERM=truecolor or 24bit, set by most modern terminals). Other
+  terminals get the nearest colours from the 256-colour palette. To
+  choose yourself, set CHAT_KILLER_COLORS=truecolor or
+  CHAT_KILLER_COLORS=256.
 
 
 ================================================================================
@@ -1852,7 +1879,10 @@ Timestamps are in UTC on Windows
 
 The colours look wrong
     Use a terminal with 256-colour support, and check TERM
-    (e.g. TERM=xterm-256color).
+    (e.g. TERM=xterm-256color). If colours look odd inside tmux or
+    over ssh, the terminal may not pass on COLORTERM: try
+    CHAT_KILLER_COLORS=truecolor, or CHAT_KILLER_COLORS=256 if the
+    terminal can't show 24-bit colour (section 11).
 
 Everything is broken and I want a fresh start
     Quit, then delete or rename the data folder (section 17).
@@ -2139,6 +2169,9 @@ INSTALLING
   The package installs into /usr/lib/chat_killer-agent/ and
   /usr/bin/chat_killer-agent, so it never conflicts with chat_killer.
   The single file unpacks into its own cache folder.
+  It has its own applications menu entry and icon ("chat_killer-agent",
+  under Development): installed by the package, or with
+  chat_killer-agent --install-desktop for the single file.
 
 BOTH PROGRAMS
 
