@@ -5,7 +5,7 @@
 # share your settings, models and chats.
 
 pkgname=chat_killer-agent
-pkgver=0.6.5
+pkgver=0.6.6
 pkgrel=1
 pkgdesc='chat_killer with agent chats: local models that read and edit files and run sandboxed commands in a workspace (prebuilt; all CPUs + Vulkan)'
 arch=('x86_64' 'aarch64')

@@ -111,7 +111,7 @@ files in a folder you choose, and keeps going until the job is done. In a chat, 
 
   ![The agent panel right of an agent chat: workspace, context use and the changed files](docs/screenshots/agent-panel.png)
 - **Installs next to chat_killer**, with its own single file and pacman package
-  (`chat_killer-agent-0.6.5-1-x86_64.pkg.tar.zst`). Both share your settings, models and chats;
+  (`chat_killer-agent-0.6.6-1-x86_64.pkg.tar.zst`). Both share your settings, models and chats;
   agent chats are marked `%`. The normal chat_killer contains no agent code at all.
 - **Works best with tool-trained models** (Qwen, Llama 3.1+, Mistral, Hermes) and a context of
   16384+ tokens. See MANUAL.txt section 22.
@@ -130,18 +130,18 @@ quietly runs on the CPU. Everything is inside the download, so it all works offl
 
 **Single file**, which runs anywhere and needs no installation:
 ```bash
-chmod +x chat_killer-0.6.4-x86_64
-./chat_killer-0.6.4-x86_64
+chmod +x chat_killer-0.6.6-x86_64
+./chat_killer-0.6.6-x86_64
 ```
 On first run it unpacks itself (about 60 MB) into `~/.cache/chat_killer/<version>/`, which
 takes about a second. Later runs start instantly. To run it as `chat_killer`, copy it somewhere
-on your PATH, e.g. `install -m755 chat_killer-0.6.4-x86_64 ~/.local/bin/chat_killer`.
+on your PATH, e.g. `install -m755 chat_killer-0.6.6-x86_64 ~/.local/bin/chat_killer`.
 To add it to your applications menu (it opens in your terminal), run it once with
 `--install-desktop`; `--uninstall-desktop` takes it out again.
 
 **Arch Linux package**, installed with pacman:
 ```bash
-sudo pacman -U chat_killer-0.6.4-1-x86_64.pkg.tar.zst      # or ...-aarch64.pkg.tar.zst
+sudo pacman -U chat_killer-0.6.6-1-x86_64.pkg.tar.zst      # or ...-aarch64.pkg.tar.zst
 ```
 It installs into `/usr/lib/chat_killer/` (plus `/usr/bin/chat_killer`, the docs and an
 applications menu entry), with
