@@ -2,7 +2,7 @@
 # packaging/build-release.sh (chat_killer-<ver>-<arch>-files.tar.gz).
 
 pkgname=chat_killer
-pkgver=0.6.4
+pkgver=0.6.6
 pkgrel=1
 pkgdesc='IRC-style terminal chat client for local LLMs with a built-in llama.cpp engine (prebuilt; all CPUs + Vulkan)'
 arch=('x86_64' 'aarch64')
@@ -20,8 +20,8 @@ optdepends=(
 options=('!strip' '!debug')
 source_x86_64=("chat_killer-$pkgver-x86_64-files.tar.gz::$url/releases/download/v$pkgver/chat_killer-$pkgver-x86_64-files.tar.gz")
 source_aarch64=("chat_killer-$pkgver-aarch64-files.tar.gz::$url/releases/download/v$pkgver/chat_killer-$pkgver-aarch64-files.tar.gz")
-sha256sums_x86_64=('687cdb9e2805164199b444fd48aa86efa8c8c31c9db7abae94f2aee85caca114')
-sha256sums_aarch64=('8e4715e0a675adea2be5c7559b1315b6fb5c3862e0c4bf3208001f793bd9a09a')
+sha256sums_x86_64=('e0d86b2432fc02b9f8d9f04550765e4ab18686a4746c16e86c814039fd445a90')
+sha256sums_aarch64=('bc12fd58a3f236f98482066594b11f10a35e92b30d0ff2bcaa5170e709792453')
 
 package() {
   cd "chat_killer-$pkgver-$CARCH"
@@ -29,6 +29,8 @@ package() {
   install -Dm755 lib/* -t "$pkgdir/usr/lib/chat_killer/lib/"
   install -d "$pkgdir/usr/bin"
   ln -s /usr/lib/chat_killer/chat_killer "$pkgdir/usr/bin/chat_killer"
+  install -Dm644 "chat_killer.desktop" -t "$pkgdir/usr/share/applications/"
+  install -Dm644 "chat_killer.svg" -t "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
   install -Dm644 README.md MANUAL.txt -t "$pkgdir/usr/share/doc/$pkgname/"
   install -Dm644 LICENSE THIRD-PARTY-NOTICES.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
 }

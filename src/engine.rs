@@ -15,7 +15,7 @@
 use crate::backend::{BackendEvent, ChatMsg};
 use crate::config::ModelParams;
 use llama_cpp_2::context::LlamaContext;
-use llama_cpp_2::context::params::LlamaContextParams;
+use llama_cpp_2::context::params::{KvCacheType, LlamaContextParams};
 use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
@@ -433,7 +433,11 @@ fn load_model(
         } else {
             DEFAULT_CTX_CAP
         };
-        let mut cparams = LlamaContextParams::default().with_n_ctx(NonZeroU32::new(ctx));
+        let kv = kv_cache_type(&p.kv_cache);
+        let mut cparams = LlamaContextParams::default()
+            .with_n_ctx(NonZeroU32::new(ctx))
+            .with_type_k(kv)
+            .with_type_v(kv);
         let mut margins = vec![fit_margin(); llama_cpp_2::max_devices().max(1)];
         if mp
             .as_mut()
@@ -506,15 +510,32 @@ fn worker(
             return;
         }
     };
+    let mut kv_note = String::new();
     let ctx = match backend().and_then(|b| {
-        model
-            .new_context(b, context_params(&model, &params))
-            .map_err(|e| {
-                format!(
-                    "could not create a context of {} tokens: {e} — try a smaller Context size",
-                    effective_ctx(&model, &params)
-                )
-            })
+        let made = model.new_context(b, context_params(&model, &params));
+        // A quantized cache needs support the model or device may lack (head
+        // sizes it divides, flash attention for the V cache): fall back to
+        // the full-size cache, and say so.
+        let made = match made {
+            Err(_) if kv_cache_type(&params.kv_cache) != KvCacheType::F16 => {
+                let full = ModelParams {
+                    kv_cache: "f16".into(),
+                    ..params.clone()
+                };
+                kv_note = format!(
+                    " (KV cache f16: {} isn't supported for this model here)",
+                    params.kv_cache
+                );
+                model.new_context(b, context_params(&model, &full))
+            }
+            other => other,
+        };
+        made.map_err(|e| {
+            format!(
+                "could not create a context of {} tokens: {e} — try a smaller Context size",
+                effective_ctx(&model, &params)
+            )
+        })
     }) {
         Ok(c) => c,
         Err(error) => {
@@ -525,6 +546,7 @@ fn worker(
     if let Some(g) = on_gpu {
         gpu_use_add(g, 1);
     }
+    let device = device + &kv_note;
     let _ = ev.send(BackendEvent::LoadReady { load_id, device });
     serve(&model, ctx, &rx, &ev);
     if let Some(g) = on_gpu {
@@ -554,11 +576,23 @@ fn context_params(model: &LlamaModel, p: &ModelParams) -> LlamaContextParams {
     } else {
         auto_threads()
     };
+    let kv = kv_cache_type(&p.kv_cache);
     LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(effective_ctx(model, p)))
         .with_n_batch(BATCH)
         .with_n_threads(threads)
         .with_n_threads_batch(threads)
+        .with_type_k(kv)
+        .with_type_v(kv)
+}
+
+/// The KV cache setting as llama.cpp's type (anything unknown is f16).
+fn kv_cache_type(s: &str) -> KvCacheType {
+    match s {
+        "q8_0" => KvCacheType::Q8_0,
+        "q4_0" => KvCacheType::Q4_0,
+        _ => KvCacheType::F16,
+    }
 }
 
 /// Handle chat requests for a loaded model until told to shut down.
@@ -588,6 +622,11 @@ fn serve(
             gen_id,
             ev,
         );
+        let _ = ev.send(BackendEvent::Usage {
+            gen_id,
+            used: cached.len() as u64,
+            size: u64::from(ctx.n_ctx()),
+        });
         let error = if cancel.load(Ordering::Relaxed) {
             None
         } else {
@@ -615,9 +654,16 @@ struct Prompt {
 /// The template is run by llama.cpp's Jinja engine first, so any model gets
 /// its real format. If that fails, llama.cpp's built-in template patterns are
 /// tried, and finally ChatML.
-fn format_prompt(model: &LlamaModel, msgs: &[ChatMsg]) -> Result<Prompt, String> {
+fn format_prompt(model: &LlamaModel, msgs: &[ChatMsg], thinking: &str) -> Result<Prompt, String> {
     let pairs: Vec<(&str, &str)> = msgs.iter().map(|m| (m.role, m.content.as_str())).collect();
-    if let Ok(chat) = model.apply_chat_template_jinja(&pairs, true) {
+    let jinja = thinking_attempts(thinking)
+        .into_iter()
+        .find_map(|(on, effort)| {
+            model
+                .apply_chat_template_jinja(&pairs, true, on, effort)
+                .ok()
+        });
+    if let Some(chat) = jinja {
         let mut stops = chat.stops;
         if let Some(end) = jinja_turn_end(model) {
             stops.push(end);
@@ -662,12 +708,38 @@ fn format_prompt(model: &LlamaModel, msgs: &[ChatMsg]) -> Result<Prompt, String>
     })
 }
 
+/// Reasoning-effort names templates use, from least to most.
+const EFFORT_LADDER: [&str; 6] = ["minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The (enable_thinking, reasoning_effort) settings to try for a Thinking
+/// setting, best first. Templates raise an error for efforts they don't
+/// have, so the nearest levels are tried next (higher first on a tie), and
+/// finally the template's default.
+fn thinking_attempts(thinking: &str) -> Vec<(Option<bool>, Option<&'static str>)> {
+    let mut v = Vec::new();
+    if thinking == "off" {
+        v.push((Some(false), Some("off")));
+        v.push((Some(false), Some("none")));
+        v.push((Some(false), None));
+    } else if let Some(want) = EFFORT_LADDER.iter().position(|e| *e == thinking) {
+        let mut order: Vec<usize> = (0..EFFORT_LADDER.len()).collect();
+        order.sort_by_key(|&i| (want.abs_diff(i), std::cmp::Reverse(i)));
+        v.extend(
+            order
+                .into_iter()
+                .map(|i| (Some(true), Some(EFFORT_LADDER[i]))),
+        );
+    }
+    v.push((None, None));
+    v
+}
+
 /// The text the template puts after an assistant reply (its end-of-turn
 /// marker, e.g. "<|im_end|>"), found by formatting a dummy reply.
 fn jinja_turn_end(model: &LlamaModel) -> Option<String> {
     const MARK: &str = "CKREPLYMARK7392";
     let text = model
-        .apply_chat_template_jinja(&[("user", "hi"), ("assistant", MARK)], false)
+        .apply_chat_template_jinja(&[("user", "hi"), ("assistant", MARK)], false, None, None)
         .ok()?
         .prompt;
     let after = &text[text.rfind(MARK)? + MARK.len()..];
@@ -902,7 +974,7 @@ fn generate(
     ev: &Sender<BackendEvent>,
 ) -> Result<(), String> {
     let vocab = model.vocab();
-    let prompt = format_prompt(model, messages)?;
+    let prompt = format_prompt(model, messages, &p.thinking)?;
     // A marker that is one special token stops at that token (control tokens
     // are not shown as text, so the text check alone would miss them).
     let stop_tokens = marker_tokens(model, &prompt.turn_end);
@@ -971,6 +1043,11 @@ fn generate(
         cached.extend_from_slice(&tokens[pos..end]);
         pos = end;
     }
+    let _ = ev.send(BackendEvent::Usage {
+        gen_id,
+        used: tokens.len() as u64,
+        size: n_ctx as u64,
+    });
 
     let grammar = match &opts.grammar {
         None => None,
@@ -1126,6 +1203,69 @@ mod tests {
         assert!(t.ended);
     }
 
+    #[test]
+    fn thinking_levels_fall_back_to_the_nearest() {
+        let efforts =
+            |t| -> Vec<Option<&str>> { thinking_attempts(t).into_iter().map(|(_, e)| e).collect() };
+        assert_eq!(thinking_attempts(""), vec![(None, None)]);
+        assert_eq!(
+            thinking_attempts("off"),
+            vec![
+                (Some(false), Some("off")),
+                (Some(false), Some("none")),
+                (Some(false), None),
+                (None, None)
+            ]
+        );
+        // Ties go to the higher level; the template default comes last.
+        assert_eq!(
+            efforts("medium")[..3],
+            [Some("medium"), Some("high"), Some("low")]
+        );
+        assert_eq!(
+            efforts("max")[..3],
+            [Some("max"), Some("xhigh"), Some("high")]
+        );
+        assert_eq!(efforts("low").last(), Some(&None));
+        assert!(
+            thinking_attempts("low")
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|a| a.0 == Some(true))
+        );
+        assert_eq!(kv_cache_type("q8_0"), KvCacheType::Q8_0);
+        assert_eq!(kv_cache_type("bogus"), KvCacheType::F16);
+    }
+
+    /// The Thinking setting reaches a real template: Qwen 4's takes only
+    /// xhigh/high/low/off and raises an error for anything else.
+    ///   CHAT_KILLER_TEST_QWEN_MODEL=<model with Qwen 4's template> cargo test -- --ignored thinking_setting
+    #[test]
+    #[ignore]
+    fn thinking_setting_reaches_the_template() {
+        let path = PathBuf::from(
+            std::env::var("CHAT_KILLER_TEST_QWEN_MODEL").expect("set CHAT_KILLER_TEST_QWEN_MODEL"),
+        );
+        let mp = llama_cpp_2::model::params::LlamaModelParams::default().with_n_gpu_layers(0);
+        let model = LlamaModel::load_from_file(backend().unwrap(), &path, &mp).unwrap();
+        let msgs = [ChatMsg {
+            role: "user",
+            content: "hi".into(),
+        }];
+        for (setting, expect) in [
+            ("", "set to high."),
+            ("off", "set to off."),
+            ("low", "set to low."),
+            ("medium", "set to high."),
+            ("high", "set to high."),
+            ("max", "set to xhigh."),
+        ] {
+            let p = format_prompt(&model, &msgs, setting).unwrap();
+            assert!(p.text.contains(expect), "{setting:?}: {:?}", p.text);
+        }
+    }
+
     /// The model's own template is used, BOS is not doubled, and its
     /// end-of-turn marker is found:
     ///   CHAT_KILLER_TEST_TEMPLATE_MODEL=/path/model.gguf cargo test -- --ignored template --nocapture
@@ -1149,7 +1289,7 @@ mod tests {
                 content: "hello, can you tell me your name?".into(),
             },
         ];
-        let p = format_prompt(&model, &msgs).unwrap();
+        let p = format_prompt(&model, &msgs, "").unwrap();
         println!("prompt: {:?}\nturn end: {:?}", p.text, p.turn_end);
         let tokens = model.vocab().tokenize(p.text.as_bytes(), true, true);
         let bos = model.vocab().bos();
@@ -1357,7 +1497,8 @@ mod tests {
 
     /// End-to-end check with a real GGUF file:
     ///   CHAT_KILLER_TEST_MODEL=/path/model.gguf cargo test -- --ignored engine
-    /// Optionally CHAT_KILLER_TEST_MODEL2 for a second, different model.
+    /// Optionally CHAT_KILLER_TEST_MODEL2 for a second, different model, and
+    /// CHAT_KILLER_TEST_KV for the KV cache type (e.g. q4_0).
     #[test]
     #[ignore]
     fn engine_round_trip() {
@@ -1375,6 +1516,7 @@ mod tests {
             max_tokens: 24,
             ctx_size: 1024,
             seed: 7,
+            kv_cache: std::env::var("CHAT_KILLER_TEST_KV").unwrap_or_else(|_| "f16".into()),
             ..Default::default()
         };
         engine.load(1, 1, path.clone(), params.clone(), auto.clone());

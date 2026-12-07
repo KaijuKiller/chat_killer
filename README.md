@@ -3,11 +3,12 @@
 An IRC-style terminal chat client for local LLMs. It is **one self-contained program**:
 llama.cpp is built in, so GGUF models run inside chat_killer itself, with no separate
 server to install or manage. It also works with **Ollama** models. The default colour
-theme, *crimson*, is red on black; five others are built in.
+theme, *entropy*, is red on black with square corners, matching Entropy_OS and tv_killer;
+five others are built in.
 
 ![chat_killer: an IRC-style chat with a local model, sessions and models in the sidebar](docs/screenshots/chat.png)
 
-*The crimson theme, with an example conversation. More screenshots below.*
+*The entropy theme, with an example conversation. More screenshots below.*
 
 **Platforms:** Linux, on x86_64 and aarch64 (64-bit ARM). macOS and Windows have never been
 built or tested, and the agent build and single-file version are Linux-only.
@@ -54,14 +55,22 @@ report anything that looks wrong.
   listed with its free memory. It's locked while a model is loaded; `/unload` first.
 - **A parameter menu opens every time you load a model.** Values are saved per model and
   filled in on the next load. The menu covers nickname, system prompt, temperature, top-p,
-  top-k, min-p, repeat penalty, max tokens, seed, context size, GPU layers and threads.
+  top-k, min-p, repeat penalty, max tokens, seed, context size, GPU layers, threads,
+  thinking and KV cache.
+- **Thinking control** for reasoning models (Qwen 3/4, DeepSeek R1, gpt-oss, ...): model default,
+  off, low, medium, high or max, passed to the model's own chat template. A level the model
+  doesn't have uses its nearest one.
+- **Smaller KV cache** (q8_0 or q4_0) for big contexts: about half or a quarter of the memory,
+  so more of the model fits on the GPU.
 - **Model nicknames.** Set one in the parameter menu, or with `/name Rosie` while the
   model is loaded. The nickname is saved with the model. It appears in the chat, top bar
   and sidebar in every session, and the model is told its name in its system prompt.
-- **Colour themes**: crimson (default), emerald, cobalt, amber, amethyst and mono. Pick one
+- **Colour themes**: entropy (default), emerald, cobalt, amber, amethyst and mono. Pick one
   in Settings (F2) with a live preview, or use `/theme <name>`.
 - **Left sidebar** with the session list (each session is a saved chat log) and your saved
   models. Navigate with the keyboard or mouse. `/export` writes an irssi-style `.log` file.
+- **Numbered sessions.** Alt+1…9 and Alt+0 jump to the first ten, `/go 12` or `/go name` to
+  any. `/move N` (or Shift+↑/↓ in the sidebar) puts a session at the number you want.
 - **Responsive layout.** It redraws to fit on every resize. Messages rewrap with hanging
   indents, and the sidebar hides itself on narrow windows.
 - **Highlight and copy text.** Drag the mouse over the chat to highlight text, and
@@ -96,8 +105,13 @@ files in a folder you choose, and keeps going until the job is done. In a chat, 
   starts a `<tool_call>`, it can only write valid JSON for a real tool.
 - **You stay in control:** `/permissions ask` also asks before read-only tools, `/steps N`
   limits the steps per message, and Esc stops the agent.
+- **Agent panel:** the workspace, mode and sandbox, how full the context window is, the current
+  step, and the files changed. It sits right of the chat in wide windows and below it otherwise
+  (or under the sessions, set in Settings); Ctrl+T hides it.
+
+  ![The agent panel right of an agent chat: workspace, context use and the changed files](docs/screenshots/agent-panel.png)
 - **Installs next to chat_killer**, with its own single file and pacman package
-  (`chat_killer-agent-0.6.4-1-x86_64.pkg.tar.zst`). Both share your settings, models and chats;
+  (`chat_killer-agent-0.6.6-1-x86_64.pkg.tar.zst`). Both share your settings, models and chats;
   agent chats are marked `%`. The normal chat_killer contains no agent code at all.
 - **Works best with tool-trained models** (Qwen, Llama 3.1+, Mistral, Hermes) and a context of
   16384+ tokens. See MANUAL.txt section 22.
@@ -116,18 +130,21 @@ quietly runs on the CPU. Everything is inside the download, so it all works offl
 
 **Single file**, which runs anywhere and needs no installation:
 ```bash
-chmod +x chat_killer-0.6.4-x86_64
-./chat_killer-0.6.4-x86_64
+chmod +x chat_killer-0.6.6-x86_64
+./chat_killer-0.6.6-x86_64
 ```
 On first run it unpacks itself (about 60 MB) into `~/.cache/chat_killer/<version>/`, which
 takes about a second. Later runs start instantly. To run it as `chat_killer`, copy it somewhere
-on your PATH, e.g. `install -m755 chat_killer-0.6.4-x86_64 ~/.local/bin/chat_killer`.
+on your PATH, e.g. `install -m755 chat_killer-0.6.6-x86_64 ~/.local/bin/chat_killer`.
+To add it to your applications menu (it opens in your terminal), run it once with
+`--install-desktop`; `--uninstall-desktop` takes it out again.
 
 **Arch Linux package**, installed with pacman:
 ```bash
-sudo pacman -U chat_killer-0.6.4-1-x86_64.pkg.tar.zst      # or ...-aarch64.pkg.tar.zst
+sudo pacman -U chat_killer-0.6.6-1-x86_64.pkg.tar.zst      # or ...-aarch64.pkg.tar.zst
 ```
-It installs into `/usr/lib/chat_killer/` (plus `/usr/bin/chat_killer` and the docs), with
+It installs into `/usr/lib/chat_killer/` (plus `/usr/bin/chat_killer`, the docs and an
+applications menu entry), with
 nothing unpacked at runtime. Remove it with `sudo pacman -R chat_killer`.
 
 **Requirements:** Linux with glibc 2.39 or newer (Arch, Manjaro, Ubuntu 24.04+, Fedora 40+,
@@ -172,7 +189,7 @@ files. The recipe that builds the package from source instead is `packaging/arch
 
 Six colour themes, switched in Settings (F2) or with `/theme`:
 
-![The six themes: crimson, emerald, cobalt, amber, amethyst and mono](docs/screenshots/themes.png)
+![The six themes: entropy, emerald, cobalt, amber, amethyst and mono](docs/screenshots/themes.png)
 
 ## Keys
 | Key | Action |
@@ -184,9 +201,10 @@ Six colour themes, switched in Settings (F2) or with `/theme`:
 | F2 / Ctrl+G | settings & colour theme |
 | F3 / Ctrl+P | parameters of loaded model |
 | F4 / Ctrl+O | Ollama browser (Enter load, p pull, r refresh) |
-| Alt+1…9, Alt+↑/↓, Ctrl+X | switch session |
+| Alt+1…9, Alt+0, Alt+↑/↓, Ctrl+X | switch session (`/go` for any) |
 | Ctrl+N | new session |
 | Ctrl+B | toggle sidebar |
+| Ctrl+T | toggle the agent panel (agent build) |
 | PgUp/PgDn, Shift+↑/↓, wheel | scroll |
 | drag / double-click | highlight & copy / copy a message |
 | Ctrl+Y | copy last reply |

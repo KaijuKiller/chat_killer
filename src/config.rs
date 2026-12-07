@@ -72,7 +72,13 @@ pub struct ServerSettings {
     pub ollama_autostart: bool,
     pub ollama_bin: String,
     pub mouse: bool,
+    /// Where the agent panel goes: "auto", "right", "stacked" (under the
+    /// sessions) or "bottom".
+    pub agent_panel: String,
 }
+
+/// The agent panel placements.
+pub const AGENT_PANELS: [&str; 4] = ["auto", "right", "stacked", "bottom"];
 
 impl Default for ServerSettings {
     fn default() -> Self {
@@ -82,7 +88,7 @@ impl Default for ServerSettings {
                 .ok()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "you".into()),
-            theme: "crimson".into(),
+            theme: "entropy".into(),
             gpu: "auto".into(),
             startup_timeout_secs: 180,
             ollama_url: "http://127.0.0.1:11434".into(),
@@ -90,6 +96,7 @@ impl Default for ServerSettings {
             ollama_autostart: true,
             ollama_bin: "ollama".into(),
             mouse: true,
+            agent_panel: "auto".into(),
         }
     }
 }
@@ -114,7 +121,17 @@ pub struct ModelParams {
     pub gpu_layers: i64,
     /// 0 = backend default
     pub threads: i64,
+    /// How much the model thinks before answering: "" = the model's default,
+    /// or one of THINKING_LEVELS. Passed to the model's chat template.
+    pub thinking: String,
+    /// Element type of the context's key/value cache: "f16", "q8_0" or "q4_0".
+    pub kv_cache: String,
 }
+
+/// The thinking settings, besides "" (the model's default).
+pub const THINKING_LEVELS: [&str; 5] = ["off", "low", "medium", "high", "max"];
+/// The KV cache types offered.
+pub const KV_CACHE_TYPES: [&str; 3] = ["f16", "q8_0", "q4_0"];
 
 impl Default for ModelParams {
     fn default() -> Self {
@@ -131,6 +148,8 @@ impl Default for ModelParams {
             ctx_size: 4096,
             gpu_layers: -1,
             threads: 0,
+            thinking: String::new(),
+            kv_cache: "f16".into(),
         }
     }
 }
@@ -141,6 +160,7 @@ impl ModelParams {
         self.ctx_size != other.ctx_size
             || self.gpu_layers != other.gpu_layers
             || self.threads != other.threads
+            || self.kv_cache != other.kv_cache
     }
 }
 
@@ -158,6 +178,10 @@ pub struct Config {
     pub server: ServerSettings,
     pub models: BTreeMap<String, SavedModel>,
     pub last_session: Option<String>,
+    /// Chat ids in sidebar order, once the user has reordered chats.
+    /// Chats not listed follow, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub session_order: Vec<String>,
 }
 
 impl Config {

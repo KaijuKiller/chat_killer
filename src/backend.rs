@@ -94,6 +94,13 @@ pub enum BackendEvent {
         gen_id: u64,
         error: Option<String>,
     },
+    /// How much of the context window the conversation fills: `used`
+    /// tokens of `size` (0 = size unknown).
+    Usage {
+        gen_id: u64,
+        used: u64,
+        size: u64,
+    },
     OllamaModels(Result<Vec<OllamaModel>, String>),
     PullProgress {
         status: String,
@@ -701,17 +708,22 @@ impl Backend {
                 if !opts.stop.is_empty() {
                     options["stop"] = json!(opts.stop);
                 }
-                let body = json!({
+                let mut body = json!({
                     "model": name,
                     "messages": messages,
                     "stream": true,
                     "keep_alive": s.ollama_keep_alive,
                     "options": options,
                 });
+                // Ollama's levels exist for few models; only "off" is passed.
+                if p.thinking == "off" {
+                    body["think"] = json!(false);
+                }
                 let (mgr, settings, tx) = (self.ollama.clone(), s.clone(), self.tx.clone());
+                let ctx_size = p.ctx_size.max(0) as u64;
                 thread::spawn(move || {
                     let url = format!("{}/api/chat", current_ollama(&mgr, &settings));
-                    let result = stream_chat(&url, &body, gen_id, &cancel, &tx);
+                    let result = stream_chat(&url, &body, gen_id, ctx_size, &cancel, &tx);
                     let error = if cancel.load(Ordering::Relaxed) {
                         None
                     } else {
@@ -860,6 +872,7 @@ fn stream_chat(
     url: &str,
     body: &Value,
     gen_id: u64,
+    ctx_size: u64,
     cancel: &AtomicBool,
     tx: &Sender<BackendEvent>,
 ) -> Result<(), String> {
@@ -889,6 +902,15 @@ fn stream_chat(
             return Ok(());
         }
         if v["done"].as_bool() == Some(true) {
+            let count = |k: &str| v[k].as_u64().unwrap_or(0);
+            let used = count("prompt_eval_count") + count("eval_count");
+            if used > 0 {
+                let _ = tx.send(BackendEvent::Usage {
+                    gen_id,
+                    used,
+                    size: ctx_size,
+                });
+            }
             break;
         }
     }

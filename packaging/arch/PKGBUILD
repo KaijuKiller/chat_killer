@@ -1,7 +1,7 @@
 # Builds chat_killer from source (the release's source tarball): makepkg -si
 
 pkgname=chat_killer
-pkgver=0.6.4
+pkgver=0.6.6
 pkgrel=1
 pkgdesc='IRC-style terminal chat client for local LLMs with a built-in llama.cpp engine'
 arch=('x86_64' 'aarch64')
@@ -20,7 +20,7 @@ optdepends=(
 # makepkg's LTO flags would leak into the bundled llama.cpp C++ build.
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('b8b7d462e156cb6105207c5bc456ee27f581b591beaa099b75af052eff5cb76e')
+sha256sums=('9863ed5a240605f3a453d9bdd73d2bb77f726faad0fd38a97f18ab41afb29b3c')
 
 # GPU build (optional): CHAT_KILLER_FEATURES=vulkan makepkg -si
 #   vulkan needs: vulkan-headers shaderc (and vulkan-icd-loader at runtime)
@@ -50,6 +50,8 @@ check() {
 package() {
   cd "$pkgname-$pkgver"
   install -Dm755 "target/release/$pkgname" -t "$pkgdir/usr/bin/"
+  install -Dm644 "packaging/desktop/$pkgname.desktop" -t "$pkgdir/usr/share/applications/"
+  install -Dm644 "packaging/desktop/$pkgname.svg" -t "$pkgdir/usr/share/icons/hicolor/scalable/apps/"
   install -Dm644 README.md MANUAL.txt -t "$pkgdir/usr/share/doc/$pkgname/"
   install -Dm644 LICENSE THIRD-PARTY-NOTICES.txt -t "$pkgdir/usr/share/licenses/$pkgname/"
 }

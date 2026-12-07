@@ -355,6 +355,8 @@ extern "C" llama_rs_status llama_rs_chat_format_jinja(
     const char * const * contents,
     size_t n_messages,
     bool add_generation_prompt,
+    int enable_thinking,
+    const char * reasoning_effort,
     char ** out_prompt,
     char ** out_extra,
     char ** out_error) {
@@ -374,6 +376,23 @@ extern "C" llama_rs_status llama_rs_chat_format_jinja(
         const llama_vocab * vocab = llama_model_get_vocab(model);
         inputs.add_bos = llama_vocab_get_add_bos(vocab);
         inputs.add_eos = llama_vocab_get_add_eos(vocab);
+        // chat_killer: the thinking settings. enable_thinking < 0 keeps the
+        // template's default; reasoning_effort is passed as a template variable
+        // when not empty (as llama-server's chat_template_kwargs).
+        if (enable_thinking >= 0) {
+            inputs.enable_thinking = enable_thinking != 0;
+        }
+        if (reasoning_effort && *reasoning_effort) {
+            // Passed as JSON text; the value is a plain word, checked by the caller.
+            std::string quoted = "\"";
+            for (const char * c = reasoning_effort; *c; ++c) {
+                if (*c != '"' && *c != '\\' && static_cast<unsigned char>(*c) >= 0x20) {
+                    quoted.push_back(*c);
+                }
+            }
+            quoted.push_back('"');
+            inputs.chat_template_kwargs["reasoning_effort"] = quoted;
+        }
         for (size_t i = 0; i < n_messages; ++i) {
             common_chat_msg msg;
             msg.role    = roles[i] ? roles[i] : "";

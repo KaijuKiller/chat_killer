@@ -114,6 +114,20 @@ pub fn char_width(c: char) -> usize {
 }
 
 /// Truncate to a display width, appending an ellipsis if shortened.
+/// A line like "/load /models/x.gguf" or "/help": a slash command, not a
+/// path. Its first word is "/name" with no other slash, is not a .gguf
+/// file name, and is not an existing file.
+pub fn is_command_line(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    let Some(name) = first.strip_prefix('/') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.to_ascii_lowercase().ends_with(".gguf")
+        && !std::path::Path::new(first).exists()
+}
+
 pub fn truncate(s: &str, max: usize) -> String {
     if str_width(s) <= max {
         return s.to_string();
@@ -439,6 +453,18 @@ pub fn human_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slash_commands_are_not_paths() {
+        assert!(is_command_line("/load /models/Qwen4-35B.gguf"));
+        assert!(is_command_line("  /help"));
+        assert!(is_command_line("/go 3"));
+        assert!(!is_command_line("/models/Qwen4-35B.gguf"));
+        assert!(!is_command_line("/model.gguf"));
+        assert!(!is_command_line("/tmp"), "an existing file or folder");
+        assert!(!is_command_line("hello /load"));
+        assert!(!is_command_line("/"));
+    }
 
     #[test]
     fn wrap_basic() {

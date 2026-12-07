@@ -71,6 +71,8 @@ patchelf --force-rpath --set-rpath '$ORIGIN/lib' "$STAGE/$APP"
 patchelf --force-rpath --set-rpath '$ORIGIN' "$STAGE"/lib/*.so*
 "$STRIP" --strip-unneeded "$STAGE"/lib/*.so* "$STAGE/$APP"
 install -m644 "$ROOT/README.md" "$ROOT/MANUAL.txt" "$ROOT/LICENSE" "$ROOT/THIRD-PARTY-NOTICES.txt" "$STAGE/"
+# Menu entry and icon (installed by the pacman packages).
+install -m644 "$ROOT/packaging/desktop/$APP.desktop" "$ROOT/packaging/desktop/$APP.svg" "$STAGE/"
 
 # Every library dependency must be either bundled or a standard system library.
 for f in "$STAGE/$APP" "$STAGE"/lib/*; do

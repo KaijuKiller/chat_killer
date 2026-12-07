@@ -5,7 +5,7 @@
                      An IRC-style terminal chat client for
                         local large language models
 
-                              User Manual  -  v0.6.4
+                              User Manual  -  v0.6.6
 
 ================================================================================
 
@@ -50,8 +50,9 @@ chat_killer is a terminal program for chatting with large language models
 that run on your own computer. Its look and feel are modelled on classic
 IRC clients such as irssi: a topic bar at the top, a channel list on the
 left, timestamped "<nick> message" lines, a status bar, and a one-line input
-prompt at the bottom. The default colour theme, "crimson", is red on black;
-five other themes are built in.
+prompt at the bottom. The default colour theme, "entropy", is red on a warm
+near-black, the same palette as Entropy_OS and tv_killer; five other themes
+are built in. All frames have square corners.
 
 chat_killer is ONE SELF-CONTAINED PROGRAM. The llama.cpp inference engine
 is compiled into it, so there is no separate model server to install,
@@ -165,8 +166,8 @@ WHICH DOWNLOAD?
   Each comes in two forms with exactly the same contents. Use whichever
   you like:
 
-    chat_killer-0.6.4-x86_64                  the single-file version
-    chat_killer-0.6.4-1-x86_64.pkg.tar.zst    the Arch Linux package
+    chat_killer-0.6.6-x86_64                  the single-file version
+    chat_killer-0.6.6-1-x86_64.pkg.tar.zst    the Arch Linux package
 
 WHAT'S INSIDE
 
@@ -186,13 +187,13 @@ WHAT'S INSIDE
 
 OPTION A: THE SINGLE FILE
 
-    chmod +x chat_killer-0.6.4-x86_64
-    ./chat_killer-0.6.4-x86_64
+    chmod +x chat_killer-0.6.6-x86_64
+    ./chat_killer-0.6.6-x86_64
 
   That's all. To run it as "chat_killer" from anywhere, copy it into a
   folder on your PATH:
 
-    install -m755 chat_killer-0.6.4-x86_64 ~/.local/bin/chat_killer
+    install -m755 chat_killer-0.6.6-x86_64 ~/.local/bin/chat_killer
 
   How it works: the file is a small launcher with the real program and
   its libraries packed inside. On the first run of each version it
@@ -209,9 +210,19 @@ OPTION A: THE SINGLE FILE
   To unpack somewhere else, for example if your home folder is mounted
   "noexec", set CHAT_KILLER_CACHE_DIR to another folder.
 
+  To start it from your applications menu, run once:
+
+    ./chat_killer-0.6.6-x86_64 --install-desktop
+
+  This adds a menu entry and icon for you only, in
+  ~/.local/share/applications and ~/.local/share/icons, pointing at the
+  file where it is now. It opens in your default terminal. If you move
+  the file, run --install-desktop again from the new place;
+  --uninstall-desktop removes the entry and icon.
+
 OPTION B: THE ARCH LINUX PACKAGE
 
-    sudo pacman -U chat_killer-0.6.4-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-0.6.6-1-x86_64.pkg.tar.zst
 
   This installs (and pacman tracks):
 
@@ -220,8 +231,13 @@ OPTION B: THE ARCH LINUX PACKAGE
                                       llama.cpp libraries
     /usr/share/doc/chat_killer/       this manual and the README
     /usr/share/licenses/chat_killer/  the license
+    /usr/share/applications/chat_killer.desktop
+                                      the applications menu entry
+    /usr/share/icons/hicolor/scalable/apps/chat_killer.svg
+                                      its icon
 
-  Nothing is unpacked at runtime. Remove it with:
+  The menu entry opens chat_killer in your default terminal. Nothing is
+  unpacked at runtime. Remove it with:
 
     sudo pacman -R chat_killer
 
@@ -308,6 +324,9 @@ BUILDING FROM SOURCE (OPTIONAL)
                                     revision built in, and exit.
     chat_killer --selftest <file>   Test the engine with a model, without
                                     the interface (section 3).
+    chat_killer --install-desktop   Add a menu entry and icon for this
+                                    file, for you only (section 3).
+    chat_killer --uninstall-desktop Remove them again.
 
 If you give a path that isn't an existing .gguf file, chat_killer prints
 an error and exits without starting the interface.
@@ -824,10 +843,22 @@ CREATING
 
 SWITCHING
     Alt+1 ... Alt+9         jump to session 1-9 (Alt+0 = session 10)
+    /go <number or name>    jump to any session: "/go 12", "/go research",
+                            or the start of a name if only one session
+                            starts that way ("/go res")
     Alt+Up / Alt+Down       previous / next session
     Ctrl+X                  next session (for terminals without Alt)
     Sidebar + Enter         open the selected session
     Mouse click             click a session in the sidebar
+
+REORDERING
+  Every session has a number: its place in the sidebar. To keep your
+  favourite sessions on Alt+1 ... Alt+0, move them up the list:
+    /move <number>          make the current session that number; the
+                            others move down to make room (/mv works too)
+    Shift+Up / Shift+Down   in the sidebar: move the selected session up
+                            or down one place
+  The order is remembered. New sessions go to the end of the list.
 
 RENAMING
     /rename <name>          rename the current session (/topic works too)
@@ -953,8 +984,8 @@ The sidebar has two lists.
 
 SESSIONS
   Each row shows:
-    * a number 1-9, then 0 for the tenth session (the Alt+number
-      shortcut),
+    * its number (Alt+1 ... Alt+9 and Alt+0 jump to the first ten, /go
+      to any; /move or Shift+Up/Down changes it, see section 9),
     * "#", or a spinner while a reply is being written into that session,
     * the session name (bold red for the current session),
     * on the right, the number of chat messages (yours and the model's).
@@ -982,6 +1013,7 @@ SESSIONS and then on into MODELS as one continuous list.
     e or p             on a model: edit its saved parameters without
                        loading it
     r                  on a session: rename it
+    Shift+Up/Down      on a session: move it up / down the list
     n                  create a new session (asks for a name)
     d or Delete        on a session: delete it (asks first)
                        on a model:   forget its saved parameters (asks
@@ -1018,7 +1050,7 @@ parameter menu (section 12).
       The interface's colours. Change it with Left/Right (or Enter or
       Space). The whole screen previews the theme immediately. Save
       keeps it; Esc or Cancel goes back to the theme you had.
-      Default: crimson
+      Default: entropy
 
   Load timeout (s)
       How long to wait for an Ollama model to load before giving up,
@@ -1054,6 +1086,15 @@ parameter menu (section 12).
       Needed for highlighting and copying with the mouse (section 15).
       Default: on
 
+  Agent panel  (chat_killer-agent only)
+      Where agent chats show the agent panel (section 22): automatic,
+      right of the chat, under the sessions, or below the chat.
+      Automatic puts it on the right in wide windows (140 columns or
+      more), otherwise below the chat. A placement that doesn't fit the
+      window falls back to the automatic choice. Ctrl+T hides or shows
+      the panel.
+      Default: automatic
+
 APPLYING CHANGES
   * Settings are saved when you press Save (or Ctrl+S).
   * If you change the Ollama URL while an Ollama model is loaded, type
@@ -1061,10 +1102,12 @@ APPLYING CHANGES
 
 COLOUR THEMES
 
-  Every theme keeps the black background and changes the accent colours
-  (bars, borders, nicks, highlights and code blocks):
+  Every theme shares the same warm near-black background and text
+  colours and changes the accent colours (bars, borders, nicks,
+  highlights and code blocks):
 
-    crimson    red on black (the default and original look)
+    entropy    red on black, the Entropy_OS palette (the default;
+               "crimson", the old name, still works)
     emerald    green
     cobalt     blue
     amber      orange
@@ -1078,6 +1121,12 @@ COLOUR THEMES
 
   The theme is saved in config.json and used every time chat_killer
   starts.
+
+  The themes use 24-bit colour on terminals that announce it
+  (COLORTERM=truecolor or 24bit, set by most modern terminals). Other
+  terminals get the nearest colours from the 256-colour palette. To
+  choose yourself, set CHAT_KILLER_COLORS=truecolor or
+  CHAT_KILLER_COLORS=256.
 
 
 ================================================================================
@@ -1150,6 +1199,41 @@ loaded; changing it on a loaded model reloads it automatically.
                                                  (about one per physical
                                                  core). [reload]
 
+  Thinking         model      model default,     How much a thinking
+                   default    off, low, medium,  model reasons before it
+                              high, max          answers (see below).
+
+  KV cache         f16        f16, q8_0, q4_0    How the context is kept
+                                                 in memory. q8_0 needs
+                                                 about half the memory of
+                                                 f16 and is nearly
+                                                 lossless; q4_0 about a
+                                                 quarter, with some loss.
+                                                 Built-in engine only.
+                                                 [reload]
+
+THINKING
+  Thinking models (Qwen 3 and 4, DeepSeek R1, gpt-oss, ...) reason before
+  they answer; the status bar says "thinking" meanwhile, and the
+  reasoning itself is not shown. Thinking sets how much:
+    model default  whatever the model's chat template does by default
+    off            no reasoning: faster answers, less careful ones
+    low ... max    a reasoning effort, passed to the model's own chat
+                   template
+  Models name their levels differently, and many have only some of them
+  (Qwen 4 has low, high and xhigh). A level the model doesn't have uses
+  the nearest one it has: on Qwen 4, medium becomes high and max becomes
+  xhigh. A model that doesn't reason ignores this setting. With Ollama,
+  only "off" is passed on.
+
+KV CACHE
+  The KV cache holds the context, and with a big context size it can
+  need as much memory as the model itself. q8_0 or q4_0 make it smaller,
+  so more of the model fits on the GPU (the automatic GPU layers account
+  for it). If the model or device can't use a smaller cache (some small
+  models, or GPUs without the needed support), the full-size f16 cache
+  is used and the "is ready" message says so.
+
 Invalid values (a letter where a number is needed, or a number out of
 range) are rejected with a red message naming the field and the allowed
 range.
@@ -1168,6 +1252,8 @@ How the values map to each backend:
   Context size     context window                 num_ctx (only if > 0)
   GPU layers       layers offloaded (if >= 0)     num_gpu (only if >= 0)
   CPU threads      threads (if > 0)               num_thread (only if > 0)
+  Thinking         chat template settings         think: false (off only)
+  KV cache         cache element type             (not passed)
 
 "If" / "only if" means that when the value is at its "default" setting,
 it is not applied, so the engine or Ollama uses its own default. With a
@@ -1189,13 +1275,15 @@ GLOBAL (work anywhere unless a dialog is open)
   F3      Ctrl+P           Parameters of the loaded model
   F4      Ctrl+O           Ollama model browser
   Ctrl+N                   New session
-  Alt+1 ... Alt+9, Alt+0   Jump to session 1-10
+  Alt+1 ... Alt+9, Alt+0   Jump to session 1-10 (/go for any)
   Alt+Up / Alt+Down        Previous / next session
   Ctrl+X                   Next session
   Ctrl+B                   Show / hide the sidebar
+  Ctrl+T                   Show / hide the agent panel (agent chats)
   Tab / Shift+Tab          Switch focus between input and sidebar
   PageUp / PageDown        Scroll the chat a page
-  Shift+Up / Shift+Down    Scroll the chat one line
+  Shift+Up / Shift+Down    Scroll the chat one line (in the sidebar:
+                           move the selected session)
   Ctrl+Home / Ctrl+End     Scroll to the top / bottom
   Esc                      Clear a text highlight; otherwise stop the
                            reply being written (and, in a multiplayer
@@ -1285,6 +1373,8 @@ SESSIONS
 
   /new [name]  | join | j    Create a session (automatic name if none).
   /rename [name] | topic     Rename the current session (asks if no name).
+  /go <number or name>       Jump to a session (also /g).
+  /move <number> | mv        Move the current session to that number.
   /delete | part | close     Delete the current session (asks first).
   /clear                     Delete all messages in the current session
                              (asks first).
@@ -1636,7 +1726,7 @@ STOPPING A REPLY
     The model is newer than the llama.cpp built into your chat_killer:
     either its architecture or the way its tokenizer splits text. The
     version "chat_killer --version" shows which llama.cpp it has, e.g.
-    "chat_killer 0.6.4 (llama.cpp 8b8de44)". Brand-new model families
+    "chat_killer 0.6.6 (llama.cpp 8b8de44)". Brand-new model families
     need a chat_killer built with a newer llama.cpp; until then, run the
     model through Ollama if Ollama already supports it. (0.4.1 added
     Inkling 2; 0.6.4 added Qwen 4.)
@@ -1789,7 +1879,10 @@ Timestamps are in UTC on Windows
 
 The colours look wrong
     Use a terminal with 256-colour support, and check TERM
-    (e.g. TERM=xterm-256color).
+    (e.g. TERM=xterm-256color). If colours look odd inside tmux or
+    over ssh, the terminal may not pass on COLORTERM: try
+    CHAT_KILLER_COLORS=truecolor, or CHAT_KILLER_COLORS=256 if the
+    terminal can't show 24-bit colour (section 11).
 
 Everything is broken and I want a fresh start
     Quit, then delete or rename the data folder (section 17).
@@ -1847,6 +1940,7 @@ Everything is broken and I want a fresh start
   HELP                   F1             SETTINGS       F2 / Ctrl+G
   MODEL PARAMS           F3 / Ctrl+P    OLLAMA         F4 / Ctrl+O
   NEW SESSION            Ctrl+N         SWITCH         Alt+1..9, Alt+Up/Down
+  GO TO SESSION          /go 12, /go name  REORDER     /move N, Shift+Up/Down
   SIDEBAR FOCUS          Tab            HIDE SIDEBAR   Ctrl+B
   SCROLL                 PgUp / PgDn, Shift+Up/Down, mouse wheel
   HIGHLIGHT & COPY       drag in chat   COPY MESSAGE   double-click
@@ -1856,6 +1950,7 @@ Everything is broken and I want a fresh start
   QUIT                   Ctrl+Q, /quit  (Ctrl+C with nothing highlighted)
   CHECK INSTALL          chat_killer --selftest model.gguf
   AGENT CHAT             /agent <folder>  (chat_killer-agent only, section 22)
+  AGENT PANEL            Ctrl+T hides / shows, F2 -> Agent panel places it
 
 
 ================================================================================
@@ -2061,19 +2156,22 @@ INSTALLING
 
   It comes as its own files, next to the normal ones:
 
-    chat_killer-agent-0.6.4-x86_64                  single file
-    chat_killer-agent-0.6.4-1-x86_64.pkg.tar.zst    Arch package
+    chat_killer-agent-0.6.6-x86_64                  single file
+    chat_killer-agent-0.6.6-1-x86_64.pkg.tar.zst    Arch package
 
   (and the same for aarch64). Install exactly like chat_killer
   (section 3), e.g.
 
-    sudo pacman -U chat_killer-agent-0.6.4-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-agent-0.6.6-1-x86_64.pkg.tar.zst
 
   and start it with:  chat_killer-agent
 
   The package installs into /usr/lib/chat_killer-agent/ and
   /usr/bin/chat_killer-agent, so it never conflicts with chat_killer.
   The single file unpacks into its own cache folder.
+  It has its own applications menu entry and icon ("chat_killer-agent",
+  under Development): installed by the package, or with
+  chat_killer-agent --install-desktop for the single file.
 
 BOTH PROGRAMS
 
@@ -2136,6 +2234,28 @@ WHAT YOU SEE
 
   When the agent reaches its step limit, it stops and says so. Reply
   (e.g. "continue") to let it carry on, or raise the limit with /steps.
+
+THE AGENT PANEL
+
+  Agent chats have a panel with three parts:
+
+    AGENT    the workspace, the mode, whether the sandbox is on, and the
+             toolchains sandboxed commands can use ("system only" when
+             none from your home folder are mounted)
+    CONTEXT  how full the model's context window is, e.g.
+             "█████░░░░░ 14.2k / 32.8k", measured after each step, and
+             what the agent is doing: "step 3/20 · thinking 6s",
+             "running run_command", "approve edit_file?"
+    CHANGES  the files the agent changed in this chat, newest first,
+             with the number of lines added and removed. /undo takes the
+             newest back; /changes lists them all.
+
+  When the context bar turns bright red (85% or more), the conversation
+  is close to not fitting: start a new chat, or raise Context size (F3).
+
+  In wide windows the panel sits right of the chat; otherwise it is a
+  strip below the chat. It can also go under the session list. Choose in
+  Settings (F2) → Agent panel. Ctrl+T hides or shows it.
 
 APPROVALS
 

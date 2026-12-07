@@ -120,7 +120,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "chat_killer"
-version = "0.6.4"
+version = "0.6.6"
 dependencies = [
  "libc",
  "llama-cpp-2",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "chat_killer_launcher"
-version = "0.6.4"
+version = "0.6.6"
 dependencies = [
  "miniz_oxide",
 ]

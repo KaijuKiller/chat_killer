@@ -147,6 +147,51 @@ impl Message {
     }
 }
 
+/// Put sessions (oldest first) into a saved order of ids. Those not in the
+/// order keep their place after the ordered ones.
+pub fn apply_order(sessions: &mut [Session], order: &[String]) {
+    sessions.sort_by_key(|s| {
+        order
+            .iter()
+            .position(|id| *id == s.id)
+            .unwrap_or(usize::MAX)
+    });
+}
+
+/// Find a chat by 1-based number, exact name, or a unique name prefix
+/// (a leading # is ignored; names compare case-insensitively).
+pub fn find_session(sessions: &[Session], arg: &str) -> Result<usize, String> {
+    let arg = arg.trim();
+    if let Ok(n) = arg.parse::<usize>() {
+        return if (1..=sessions.len()).contains(&n) {
+            Ok(n - 1)
+        } else {
+            Err(format!("there is no chat {n} (1–{})", sessions.len()))
+        };
+    }
+    let want = arg.trim_start_matches(['#', '&', '%']).to_lowercase();
+    if want.is_empty() {
+        return Err("usage: /go <number or name>".into());
+    }
+    if let Some(i) = sessions.iter().position(|s| s.name.to_lowercase() == want) {
+        return Ok(i);
+    }
+    let hits: Vec<usize> = (0..sessions.len())
+        .filter(|&i| sessions[i].name.to_lowercase().starts_with(&want))
+        .collect();
+    match hits[..] {
+        [i] => Ok(i),
+        [] => Err(format!("no chat named #{want}")),
+        _ => Err(format!(
+            "#{want} matches {}",
+            hits.iter()
+                .map(|&i| format!("#{}", sessions[i].name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -316,5 +361,39 @@ impl SessionStore {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn named(names: &[&str]) -> Vec<Session> {
+        names.iter().map(|n| Session::new(*n)).collect()
+    }
+
+    #[test]
+    fn find_session_by_number_or_name() {
+        let s = named(&["main", "research", "rust-help", "rust-bugs"]);
+        assert_eq!(find_session(&s, "1"), Ok(0));
+        assert_eq!(find_session(&s, "4"), Ok(3));
+        assert!(find_session(&s, "5").is_err());
+        assert!(find_session(&s, "0").is_err());
+        assert_eq!(find_session(&s, "#Research"), Ok(1));
+        assert_eq!(find_session(&s, "res"), Ok(1));
+        assert_eq!(find_session(&s, "rust-b"), Ok(3));
+        let e = find_session(&s, "rust").unwrap_err();
+        assert!(e.contains("#rust-help") && e.contains("#rust-bugs"), "{e}");
+        assert!(find_session(&s, "nope").is_err());
+        assert!(find_session(&s, "#").is_err());
+    }
+
+    #[test]
+    fn saved_order_comes_first() {
+        let mut s = named(&["a", "b", "c", "d"]);
+        let order = vec![s[2].id.clone(), "gone".into(), s[0].id.clone()];
+        apply_order(&mut s, &order);
+        let names: Vec<&str> = s.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(names, ["c", "a", "b", "d"]);
     }
 }

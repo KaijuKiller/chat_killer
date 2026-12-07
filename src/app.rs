@@ -15,7 +15,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::{Position, Rect};
 use ratatui::widgets::ListState;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -238,6 +238,13 @@ pub struct App {
     pub pull: Option<Pull>,
     pub flash: Option<(String, Instant)>,
     pub sidebar_visible: bool,
+    /// Agent chats: show the agent panel (Ctrl+T).
+    pub agent_panel_visible: bool,
+    /// Context use per chat id, from the last reply: (tokens used, window
+    /// size; 0 = unknown).
+    pub usage: HashMap<String, (u64, u64)>,
+    /// Toolchain names found in the home folder, for the agent panel.
+    pub toolchain_names: Option<Vec<String>>,
     pub hit: HitAreas,
     pub should_quit: bool,
     pub mouse_changed: bool,
@@ -271,6 +278,7 @@ impl App {
         let store = SessionStore::new(&paths.sessions);
         let (mut sessions, w) = store.load_all();
         warnings.extend(w);
+        crate::session::apply_order(&mut sessions, &cfg.session_order);
         if sessions.is_empty() {
             let s = Session::new("main");
             let _ = store.save(&s);
@@ -318,6 +326,9 @@ impl App {
             pull: None,
             flash: None,
             sidebar_visible: true,
+            agent_panel_visible: true,
+            usage: HashMap::new(),
+            toolchain_names: None,
             hit: HitAreas::default(),
             should_quit: false,
             mouse_changed: false,
@@ -454,7 +465,7 @@ impl App {
                             format!(" on {device}")
                         };
                         self.notice(format!(
-                            "{} [{}] is ready{on} ({secs:.1}s) — ctx {}, temp {}, top-p {}.{}",
+                            "{} [{}] is ready{on} ({secs:.1}s) — ctx {}, temp {}, top-p {}{}{}.{}",
                             self.cfg.display_name(&source),
                             source.kind(),
                             if p.ctx_size > 0 {
@@ -464,6 +475,16 @@ impl App {
                             },
                             p.temperature,
                             p.top_p,
+                            if p.thinking.is_empty() {
+                                String::new()
+                            } else {
+                                format!(", thinking {}", p.thinking)
+                            },
+                            if p.kv_cache == "f16" || source.kind() != "gguf" {
+                                String::new()
+                            } else {
+                                format!(", KV {}", p.kv_cache)
+                            },
                             if party { "" } else { " Say something!" }
                         ));
                     }
@@ -500,6 +521,11 @@ impl App {
                     .and_then(|s| s.messages.get_mut(mi))
                 {
                     m.content.push_str(&util::sanitize(&text));
+                }
+            }
+            BackendEvent::Usage { gen_id, used, size } => {
+                if let Some(g) = self.generation.as_ref().filter(|g| g.id == gen_id) {
+                    self.usage.insert(g.session_id.clone(), (used, size));
                 }
             }
             BackendEvent::GenDone { gen_id, error } => {
@@ -763,6 +789,10 @@ impl App {
                 return;
             }
             KeyCode::Char('n') if ctrl => return self.new_session(None),
+            KeyCode::Char('t') if ctrl && cfg!(feature = "agent") => {
+                self.agent_panel_visible = !self.agent_panel_visible;
+                return;
+            }
             KeyCode::Char('x') if ctrl => return self.cycle_session(1),
             KeyCode::Up if alt => return self.cycle_session(-1),
             KeyCode::Down if alt => return self.cycle_session(1),
@@ -779,6 +809,24 @@ impl App {
             }
             KeyCode::PageUp => return self.scroll_by(self.page_height.max(2) as isize - 1),
             KeyCode::PageDown => return self.scroll_by(-(self.page_height.max(2) as isize - 1)),
+            // In the sidebar, Shift+↑/↓ moves the selected chat.
+            KeyCode::Up | KeyCode::Down
+                if shift
+                    && self.focus == Focus::Sidebar
+                    && self.sidebar_sel < self.sessions.len() =>
+            {
+                let from = self.sidebar_sel;
+                let to = if key.code == KeyCode::Up {
+                    from.checked_sub(1)
+                } else {
+                    Some(from + 1).filter(|&t| t < self.sessions.len())
+                };
+                if let Some(to) = to {
+                    self.move_session(from, to);
+                    self.sidebar_sel = to;
+                }
+                return;
+            }
             KeyCode::Up if shift => return self.scroll_by(1),
             KeyCode::Down if shift => return self.scroll_by(-1),
             KeyCode::Home if ctrl => return self.scroll = usize::MAX / 2,
@@ -1440,10 +1488,14 @@ impl App {
         self.scroll = 0;
 
         // File paths first: on Unix an absolute path also starts with '/'.
-        if let Some(paths) = util::parse_dropped_gguf(&text) {
+        // But "/load /models/x.gguf" is a command: its first word has no
+        // other slash and is not a file.
+        if !util::is_command_line(&text)
+            && let Some(paths) = util::parse_dropped_gguf(&text)
+        {
             return self.open_gguf(paths);
         }
-        if util::looks_like_gguf_path(&text) {
+        if !util::is_command_line(&text) && util::looks_like_gguf_path(&text) {
             self.error(format!("file not found: {}", text.trim()));
             return;
         }
@@ -2663,6 +2715,50 @@ impl App {
         self.save_config();
     }
 
+    /// Move chat `from` to position `to` (0-based); the open chat stays open.
+    fn move_session(&mut self, from: usize, to: usize) {
+        let n = self.sessions.len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        let cur_id = self.sessions[self.current].id.clone();
+        let s = self.sessions.remove(from);
+        self.sessions.insert(to, s);
+        self.current = self
+            .sessions
+            .iter()
+            .position(|s| s.id == cur_id)
+            .unwrap_or(0);
+        self.cfg.session_order = self.sessions.iter().map(|s| s.id.clone()).collect();
+        self.save_config();
+    }
+
+    fn move_command(&mut self, arg: &str) {
+        let n = self.sessions.len();
+        let Ok(to) = arg.trim().parse::<usize>() else {
+            return self.error(format!(
+                "usage: /move <1–{n}> — moves this chat to that number"
+            ));
+        };
+        if !(1..=n).contains(&to) {
+            return self.error(format!("there are {n} chats; pick 1–{n}"));
+        }
+        let name = self.cur().name.clone();
+        self.move_session(self.current, to - 1);
+        self.sidebar_sel = self.current;
+        self.set_flash(format!("#{name} is now chat {to}"));
+    }
+
+    fn go_command(&mut self, arg: &str) {
+        match crate::session::find_session(&self.sessions, arg) {
+            Ok(i) => {
+                self.switch_session(i);
+                self.sidebar_sel = i;
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
     fn cycle_session(&mut self, delta: isize) {
         let n = self.sessions.len() as isize;
         let i = (self.current as isize + delta).rem_euclid(n) as usize;
@@ -2855,6 +2951,8 @@ impl App {
             "new" | "join" | "j" => {
                 self.new_session((!arg.is_empty()).then(|| arg.to_string()));
             }
+            "move" | "mv" => self.move_command(arg),
+            "go" | "g" => self.go_command(arg),
             "rename" | "topic" => {
                 if arg.is_empty() {
                     self.open_rename();
@@ -3533,6 +3631,7 @@ mod tests {
         let Ok(dir) = std::env::var("CK_SCREEN_DIR") else {
             return;
         };
+        crate::theme::set_truecolor(true);
         let root = std::env::temp_dir().join(format!("ck-readme-{}", std::process::id()));
         let (mut app, inkling) = demo_app(&root);
         let mut main = chat_session("Inkling");
@@ -3575,7 +3674,7 @@ mod tests {
                 ));
             }
             grid.push_str("</div>");
-            crate::theme::set("crimson");
+            crate::theme::set("entropy");
             std::fs::write(format!("{dir}/themes.html"), page("themes", &grid)).unwrap();
         }
 
@@ -3632,6 +3731,30 @@ mod tests {
                 page("chat_killer-agent", &screen_html(&mut app, 124, 34)),
             )
             .unwrap();
+
+            // The agent panel in each placement, after the edit was made.
+            app.modal = None;
+            app.usage
+                .insert(app.sessions[3].id.clone(), (27_900, 32_768));
+            app.sessions[3].undo.push(crate::session::UndoEntry {
+                path: ws.join("src/main.rs"),
+                backup: None,
+                written: 0,
+                desc: "edit_file src/main.rs (+5 -1)".into(),
+                ts: at(1),
+            });
+            for (name, place, w, h) in [
+                ("panel-right", "right", 170, 40),
+                ("panel-stacked", "stacked", 120, 40),
+                ("panel-bottom", "bottom", 110, 44),
+            ] {
+                app.cfg.server.agent_panel = place.into();
+                std::fs::write(
+                    format!("{dir}/{name}.html"),
+                    page("chat_killer-agent", &screen_html(&mut app, w, h)),
+                )
+                .unwrap();
+            }
         }
         let server = app.cfg.server.clone();
         app.backend.shutdown(&server);
@@ -3812,6 +3935,123 @@ mod tests {
         let reply = r#"<tool_call>{"name": "write_file", "arguments": {"path": "x.txt", "content": "x"}}</tool_call>"#;
         app.agent_after_reply(si, 0, speaker, reply);
         assert!(app.modal.is_none() && last_tool(&app).contains("read mode"));
+        let server = app.cfg.server.clone();
+        app.backend.shutdown(&server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn chats_move_and_keep_their_order() {
+        let root = std::env::temp_dir().join(format!("ck-move-{}", std::process::id()));
+        let (mut app, _) = demo_app(&root);
+        app.sessions = (1..=12).map(|i| Session::new(format!("c{i}"))).collect();
+        app.switch_session(11);
+        let names =
+            |app: &App| -> Vec<String> { app.sessions.iter().map(|s| s.name.clone()).collect() };
+        // /move takes the open chat to a number; it stays open.
+        app.run_command("move 2");
+        assert_eq!(names(&app)[..3], ["c1", "c12", "c2"]);
+        assert_eq!(app.cur().name, "c12");
+        assert_eq!(app.current, 1);
+        // Shift+Up/Down in the sidebar moves the selected chat.
+        app.focus = Focus::Sidebar;
+        app.sidebar_sel = 1;
+        app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(names(&app)[..2], ["c12", "c1"]);
+        assert_eq!(app.sidebar_sel, 0);
+        app.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(names(&app)[0], "c12", "can't move above the top");
+        // /go by number or name; Alt+0 is chat 10.
+        app.run_command("go 5");
+        assert_eq!(app.cur().name, "c4");
+        app.run_command("go #c9");
+        assert_eq!(app.cur().name, "c9");
+        app.on_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::ALT));
+        assert_eq!(app.current, 9);
+        // The order is saved and applied on the next start.
+        let mut reloaded: Vec<Session> = app.sessions.clone();
+        reloaded.sort_by_key(|s| s.name.trim_start_matches('c').parse::<u32>().unwrap());
+        crate::session::apply_order(&mut reloaded, &app.cfg.session_order);
+        assert_eq!(
+            names(&app),
+            reloaded.iter().map(|s| s.name.clone()).collect::<Vec<_>>()
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn agent_panel_placement() {
+        use crate::ui::{PanelPlace, panel_place};
+        let root = std::env::temp_dir().join(format!("ck-panel-{}", std::process::id()));
+        let (mut app, _) = demo_app(&root);
+        let r = |w, h| Rect::new(0, 0, w, h);
+        assert_eq!(
+            panel_place(&app, r(200, 50), true),
+            None,
+            "not an agent chat"
+        );
+        let ws = root.clone();
+        app.sessions[app.current].agent = Some(AgentSettings::new(ws));
+        // Automatic: right when wide, else below, else under the sessions.
+        assert_eq!(panel_place(&app, r(150, 30), true), Some(PanelPlace::Right));
+        assert_eq!(
+            panel_place(&app, r(110, 40), true),
+            Some(PanelPlace::Bottom)
+        );
+        assert_eq!(panel_place(&app, r(110, 15), true), None);
+        // A chosen placement is used when it fits, else the automatic one.
+        app.cfg.server.agent_panel = "stacked".into();
+        assert_eq!(
+            panel_place(&app, r(150, 30), true),
+            Some(PanelPlace::Stacked)
+        );
+        assert_eq!(
+            panel_place(&app, r(150, 30), false),
+            Some(PanelPlace::Right)
+        );
+        app.cfg.server.agent_panel = "bottom".into();
+        assert_eq!(
+            panel_place(&app, r(200, 30), true),
+            Some(PanelPlace::Bottom)
+        );
+        // Ctrl+T hides and shows it.
+        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        assert_eq!(panel_place(&app, r(200, 30), true), None);
+        app.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        // The context meter shows the last reply's usage.
+        app.cfg.server.agent_panel = "right".into();
+        app.usage.insert(app.cur().id.clone(), (1500, 4096));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(150, 30)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let text: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        for want in ["AGENT", "CONTEXT", "1.5k / 4.1k", "CHANGES", "none yet"] {
+            assert!(text.contains(want), "panel lacks {want:?}");
+        }
+        let server = app.cfg.server.clone();
+        app.backend.shutdown(&server);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_command_takes_an_absolute_path() {
+        let root = std::env::temp_dir().join(format!("ck-loadcmd-{}", std::process::id()));
+        let (mut app, _) = demo_app(&root);
+        let model = root.join("m.gguf");
+        std::fs::write(&model, b"GGUF\x03\0\0\0").unwrap();
+        app.input
+            .insert_str(&format!("/load {}", model.display()), false);
+        app.submit();
+        assert!(
+            matches!(app.modal, Some(Modal::Form(..))),
+            "the load menu should open"
+        );
         let server = app.cfg.server.clone();
         app.backend.shutdown(&server);
         let _ = std::fs::remove_dir_all(&root);

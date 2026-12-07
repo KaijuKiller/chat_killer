@@ -607,16 +607,24 @@ impl LlamaModel {
     /// # Errors
     /// The template's own error message, if it can't be run.
     #[cfg(feature = "common")]
+    ///
+    /// `enable_thinking`: `None` keeps the template's default. `reasoning_effort`:
+    /// the template's `reasoning_effort` variable (e.g. "low"), if set.
     pub fn apply_chat_template_jinja(
         &self,
         chat: &[(&str, &str)],
         add_ass: bool,
+        enable_thinking: Option<bool>,
+        reasoning_effort: Option<&str>,
     ) -> Result<JinjaChat, String> {
         let cstr = |s: &str| CString::new(s.replace('\0', "")).expect("NUL bytes were removed");
         let roles: Vec<CString> = chat.iter().map(|(r, _)| cstr(r)).collect();
         let contents: Vec<CString> = chat.iter().map(|(_, c)| cstr(c)).collect();
         let role_ptrs: Vec<*const c_char> = roles.iter().map(|c| c.as_ptr()).collect();
         let content_ptrs: Vec<*const c_char> = contents.iter().map(|c| c.as_ptr()).collect();
+        let effort = reasoning_effort.map(cstr);
+        let effort_ptr = effort.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+        let thinking = enable_thinking.map_or(-1, i32::from);
         let mut prompt: *mut c_char = std::ptr::null_mut();
         let mut extra: *mut c_char = std::ptr::null_mut();
         let mut error: *mut c_char = std::ptr::null_mut();
@@ -627,6 +635,8 @@ impl LlamaModel {
                 content_ptrs.as_ptr(),
                 chat.len(),
                 add_ass,
+                thinking,
+                effort_ptr,
                 &mut prompt,
                 &mut extra,
                 &mut error,

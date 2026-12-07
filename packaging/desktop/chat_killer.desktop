@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=chat_killer
+GenericName=Local LLM Chat
+Comment=IRC-style terminal chat for local language models (llama.cpp and Ollama)
+Exec=chat_killer
+Icon=chat_killer
+Terminal=true
+Categories=Network;Chat;ConsoleOnly;
+Keywords=llm;ai;chat;llama;gguf;ollama;irc;offline;
