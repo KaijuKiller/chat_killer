@@ -1,7 +1,7 @@
 # Builds chat_killer from source (the release's source tarball): makepkg -si
 
 pkgname=chat_killer
-pkgver=0.6.6
+pkgver=0.6.7
 pkgrel=1
 pkgdesc='IRC-style terminal chat client for local LLMs with a built-in llama.cpp engine'
 arch=('x86_64' 'aarch64')
@@ -20,7 +20,7 @@ optdepends=(
 # makepkg's LTO flags would leak into the bundled llama.cpp C++ build.
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('9863ed5a240605f3a453d9bdd73d2bb77f726faad0fd38a97f18ab41afb29b3c')
+sha256sums=('efdb7538a2b8436ba61d1783d6270f14263f1514b9237db0dd4daf7517934509')
 
 # GPU build (optional): CHAT_KILLER_FEATURES=vulkan makepkg -si
 #   vulkan needs: vulkan-headers shaderc (and vulkan-icd-loader at runtime)

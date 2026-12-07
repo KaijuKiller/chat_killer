@@ -15,6 +15,8 @@ mod engine;
 mod form;
 mod select;
 mod session;
+#[cfg(feature = "agent")]
+mod sources;
 mod theme;
 mod ui;
 mod util;

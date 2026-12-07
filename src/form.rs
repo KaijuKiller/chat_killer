@@ -600,7 +600,7 @@ pub fn settings_fields(s: &ServerSettings, gpus: &[GpuInfo], locked: bool) -> Ve
                     .map(|n| (n.to_string(), n.to_string()))
                     .collect(),
             ),
-            "←/→ or Enter to change; the preview is live. crimson is the original red and black.",
+            "←/→ or Enter to change; the preview is live. entropy is the default red and black.",
         ),
         Field::new(
             "startup_timeout_secs",
@@ -661,6 +661,13 @@ pub fn settings_fields(s: &ServerSettings, gpus: &[GpuInfo], locked: bool) -> Ve
             ),
             "Where agent chats show their workspace, context use and changes. Ctrl+T hides or shows it.",
         ));
+        fields.push(Field::new(
+            "search_url",
+            "Search page",
+            &s.search_url,
+            Kind::Text,
+            "Opened in your browser by /search, with {} as the search terms. chat_killer never goes online.",
+        ));
     }
     fields
 }
@@ -702,6 +709,10 @@ pub fn settings_from(f: &Form) -> ServerSettings {
         agent_panel: match f.get("agent_panel") {
             "" => "auto".into(),
             p => p.to_string(),
+        },
+        search_url: match f.get("search_url").trim() {
+            "" => crate::config::SEARCH_URL.into(),
+            u => u.to_string(),
         },
     }
 }

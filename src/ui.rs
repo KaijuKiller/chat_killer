@@ -304,9 +304,9 @@ pub fn panel_place(app: &App, middle: Rect, sidebar: bool) -> Option<PanelPlace>
 
 /// One part of the agent panel: a header (with a note on its right) and lines.
 pub struct Section {
-    title: &'static str,
-    tag: String,
-    lines: Vec<Line<'static>>,
+    pub(crate) title: &'static str,
+    pub(crate) tag: String,
+    pub(crate) lines: Vec<Line<'static>>,
 }
 
 /// "27.9k" style token counts.
@@ -326,6 +326,13 @@ fn tilde(p: &std::path::Path) -> String {
         Some(r) => format!("~/{}", r.display()),
         None => p.display().to_string(),
     }
+}
+
+/// Sources exist only in the agent build; the normal build lists none.
+#[cfg(not(feature = "agent"))]
+struct SourceLine {
+    name: String,
+    lines: usize,
 }
 
 /// The agent panel's sections for the open (agent) chat.
@@ -427,7 +434,9 @@ pub fn agent_sections(app: &mut App) -> Vec<Section> {
         ));
     }
     let doing = if let Some(w) = wait {
-        Some(if w.approving {
+        Some(if w.ask.is_some() {
+            "asked you for a source".to_string()
+        } else if w.approving {
             format!("approve {}?", w.tool)
         } else {
             format!("running {}", w.tool)
@@ -454,6 +463,31 @@ pub fn agent_sections(app: &mut App) -> Vec<Section> {
         ));
     }
     context.push(Line::from(activity));
+
+    // SOURCES: what the user gave the agent, newest first.
+    const SOURCES_SHOWN: usize = 5;
+    #[cfg(feature = "agent")]
+    let srcs = app.sources_of(&sid).to_vec();
+    #[cfg(not(feature = "agent"))]
+    let srcs: Vec<SourceLine> = Vec::new();
+    let mut sources = Vec::new();
+    for src in srcs.iter().rev().take(SOURCES_SHOWN) {
+        sources.push(Line::from(vec![
+            Span::styled("¶ ", s(th().accent)),
+            Span::styled(src.name.clone(), s(nt().fg)),
+            Span::styled(format!(" {}l", src.lines), s(nt().dim)),
+        ]));
+    }
+    if srcs.len() > SOURCES_SHOWN {
+        sources.push(Line::styled(
+            format!("… {} earlier (/sources)", srcs.len() - SOURCES_SHOWN),
+            s(nt().dim),
+        ));
+    }
+    if srcs.is_empty() {
+        sources.push(Line::styled("none yet · /source adds one", s(nt().dim)));
+    }
+    let n_sources = srcs.len();
 
     // CHANGES: the files changed in this chat, newest first.
     let undo = &app.cur().undo;
@@ -504,6 +538,15 @@ pub fn agent_sections(app: &mut App) -> Vec<Section> {
                 undo.len().to_string()
             },
             lines: changes,
+        },
+        Section {
+            title: "SOURCES",
+            tag: if n_sources == 0 {
+                String::new()
+            } else {
+                n_sources.to_string()
+            },
+            lines: sources,
         },
     ]
 }
@@ -1184,7 +1227,12 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         );
     }
     if let Some(w) = &app.agent_wait {
-        let what = if w.approving {
+        let what = if w.ask.is_some() {
+            format!(
+                "{} waiting for a source: paste, drop files, or type · /search · /skip",
+                spinner(app)
+            )
+        } else if w.approving {
             format!("{} waiting for your approval ({})", spinner(app), w.tool)
         } else {
             format!("{} running {}", spinner(app), w.tool)
@@ -1786,6 +1834,19 @@ const AGENT_HELP: &[(&str, &str)] = &[
     ),
     ("/undo [force]", "take back the agent's last file change"),
     ("/changes", "list the agent's file changes in this chat"),
+    (
+        "/search [words]",
+        "open a web search in your browser (the agent's request by default)",
+    ),
+    ("/skip", "decline the agent's request for a source"),
+    (
+        "/sources",
+        "list the sources you gave the agent in this chat",
+    ),
+    (
+        "/source <files> | rm <name>",
+        "add files or folders as sources, or remove one",
+    ),
     (
         "/sandbox on|off",
         "run commands sandboxed (default) or unconfined",

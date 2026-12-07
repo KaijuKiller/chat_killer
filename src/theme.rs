@@ -1,6 +1,6 @@
-//! Colour themes. The default, `entropy`, uses the Entropy_OS palette (the same
-//! black and red as tv_killer). Every theme shares the warm near-black
-//! neutrals and swaps the accent colours.
+//! Colour themes. The default, `entropy`, is red on a warm near-black.
+//! Every theme shares the same near-black neutrals and swaps the accent
+//! colours.
 //!
 //! Colours are written as 24-bit RGB. On terminals that don't announce
 //! 24-bit colour (`COLORTERM=truecolor` or `24bit`), each theme uses its own

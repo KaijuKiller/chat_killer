@@ -17,6 +17,12 @@ talk to Ollama, at the address in Settings (by default `http://127.0.0.1:11434`)
 no ports itself. If it starts a private Ollama, that one listens only on this machine
 (127.0.0.1, a free port). It stores settings and chats in `~/.local/share/chat_killer/`.
 
+chat_killer has **no code that fetches anything from the internet**: no update checks, no
+telemetry, no downloads, no web tools. It works fully offline. The only network connection
+it makes is to the Ollama address above. In chat_killer-agent, `/search` hands a search
+URL to your own browser (`xdg-open`); chat_killer never reads the result. What you choose
+to paste or drop becomes a source the model reads.
+
 **chat_killer-agent** lets a model use tools on a workspace folder you choose. A model can
 be wrong, confused, or steered by text it reads (a file in the workspace can contain
 instructions aimed at the model). The agent is designed so that a misbehaving model can't do
@@ -54,6 +60,9 @@ harm without you approving it:
 - **The workspace's own contents.** Anything in the workspace can be read by the model and
   ends up in its context. Don't point the agent at a folder holding secrets (`.env` files,
   keys).
+- **Sources you give it.** Pages you paste or drop for the agent (ask_user) are read-only to
+  it and are presented as reference material, not instructions, but a web page can still
+  contain text meant to steer a model. The approvals above apply whatever it reads.
 - **The kernel and bubblewrap themselves.** The sandbox relies on Linux namespaces. It is
   strong, but it isn't a virtual machine.
 

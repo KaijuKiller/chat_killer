@@ -75,7 +75,13 @@ pub struct ServerSettings {
     /// Where the agent panel goes: "auto", "right", "stacked" (under the
     /// sessions) or "bottom".
     pub agent_panel: String,
+    /// The page /search opens in your browser; {} is replaced by the search
+    /// terms. chat_killer itself never goes online.
+    pub search_url: String,
 }
+
+/// The default search page for /search.
+pub const SEARCH_URL: &str = "https://duckduckgo.com/?q={}";
 
 /// The agent panel placements.
 pub const AGENT_PANELS: [&str; 4] = ["auto", "right", "stacked", "bottom"];
@@ -97,6 +103,7 @@ impl Default for ServerSettings {
             ollama_bin: "ollama".into(),
             mouse: true,
             agent_panel: "auto".into(),
+            search_url: SEARCH_URL.into(),
         }
     }
 }
