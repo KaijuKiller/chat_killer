@@ -5,7 +5,7 @@
                      An IRC-style terminal chat client for
                         local large language models
 
-                              User Manual  -  v0.6.6
+                              User Manual  -  v0.6.7
 
 ================================================================================
 
@@ -166,8 +166,8 @@ WHICH DOWNLOAD?
   Each comes in two forms with exactly the same contents. Use whichever
   you like:
 
-    chat_killer-0.6.6-x86_64                  the single-file version
-    chat_killer-0.6.6-1-x86_64.pkg.tar.zst    the Arch Linux package
+    chat_killer-0.6.7-x86_64                  the single-file version
+    chat_killer-0.6.7-1-x86_64.pkg.tar.zst    the Arch Linux package
 
 WHAT'S INSIDE
 
@@ -187,13 +187,13 @@ WHAT'S INSIDE
 
 OPTION A: THE SINGLE FILE
 
-    chmod +x chat_killer-0.6.6-x86_64
-    ./chat_killer-0.6.6-x86_64
+    chmod +x chat_killer-0.6.7-x86_64
+    ./chat_killer-0.6.7-x86_64
 
   That's all. To run it as "chat_killer" from anywhere, copy it into a
   folder on your PATH:
 
-    install -m755 chat_killer-0.6.6-x86_64 ~/.local/bin/chat_killer
+    install -m755 chat_killer-0.6.7-x86_64 ~/.local/bin/chat_killer
 
   How it works: the file is a small launcher with the real program and
   its libraries packed inside. On the first run of each version it
@@ -212,7 +212,7 @@ OPTION A: THE SINGLE FILE
 
   To start it from your applications menu, run once:
 
-    ./chat_killer-0.6.6-x86_64 --install-desktop
+    ./chat_killer-0.6.7-x86_64 --install-desktop
 
   This adds a menu entry and icon for you only, in
   ~/.local/share/applications and ~/.local/share/icons, pointing at the
@@ -222,7 +222,7 @@ OPTION A: THE SINGLE FILE
 
 OPTION B: THE ARCH LINUX PACKAGE
 
-    sudo pacman -U chat_killer-0.6.6-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-0.6.7-1-x86_64.pkg.tar.zst
 
   This installs (and pacman tracks):
 
@@ -1095,6 +1095,13 @@ parameter menu (section 12).
       the panel.
       Default: automatic
 
+  Search page  (chat_killer-agent only)
+      The web search /search opens in YOUR browser, with {} where the
+      search terms go, e.g. https://www.startpage.com/do/search?q={}
+      chat_killer itself never goes online; see ASKING YOU FOR SOURCES
+      in section 22.
+      Default: https://duckduckgo.com/?q={}
+
 APPLYING CHANGES
   * Settings are saved when you press Save (or Ctrl+S).
   * If you change the Ollama URL while an Ollama model is loaded, type
@@ -1366,6 +1373,10 @@ CHAT
   /agent [<folder> | off]    Make this an agent chat with that workspace.
   /steps <1-100>             Tool steps the agent may take per message.
   /permissions ask | auto    Ask before every tool call, or not.
+  /search [words]            Open a web search in your own browser.
+  /skip                      Skip the agent's request for a source.
+  /sources                   List the chat's sources.
+  /source <files> | rm <name>  Add or remove a source.
   /stop                      Stop the reply being written.
   //text                     Send "/text" to the model as a normal message.
 
@@ -1726,7 +1737,7 @@ STOPPING A REPLY
     The model is newer than the llama.cpp built into your chat_killer:
     either its architecture or the way its tokenizer splits text. The
     version "chat_killer --version" shows which llama.cpp it has, e.g.
-    "chat_killer 0.6.6 (llama.cpp 8b8de44)". Brand-new model families
+    "chat_killer 0.6.7 (llama.cpp 8b8de44)". Brand-new model families
     need a chat_killer built with a newer llama.cpp; until then, run the
     model through Ollama if Ollama already supports it. (0.4.1 added
     Inkling 2; 0.6.4 added Qwen 4.)
@@ -1951,6 +1962,7 @@ Everything is broken and I want a fresh start
   CHECK INSTALL          chat_killer --selftest model.gguf
   AGENT CHAT             /agent <folder>  (chat_killer-agent only, section 22)
   AGENT PANEL            Ctrl+T hides / shows, F2 -> Agent panel places it
+  AGENT SOURCES          /search, /skip, /sources, /source <files>
 
 
 ================================================================================
@@ -1993,6 +2005,8 @@ MODES: WHAT THE AGENT MAY DO
                        (case-insensitive)
           find_files   find files by name, e.g. "*.rs" or "*config*"
           file_info    size, type, last change, line count
+          ask_user     ask YOU to look something up (see ASKING YOU
+                       FOR SOURCES)
     edit  write_file   create a file, or replace a whole file
           edit_file    replace one exact piece of text in a file
     full  run_command  run a shell command in the workspace
@@ -2011,6 +2025,53 @@ MODES: WHAT THE AGENT MAY DO
 
   Agent chats made with 0.5 were look-only; they open in read mode.
   New agent chats start in edit mode.
+
+ASKING YOU FOR SOURCES
+
+  chat_killer never goes online, and neither does the agent. When the
+  model needs something that isn't in the workspace and that it doesn't
+  reliably know (the current documentation of a library, what an error
+  message means, a changelog), it asks you with ask_user instead of
+  guessing:
+
+    08:12 -*- Qwen asks you to look something up: the current
+              signature of tokio::time::timeout
+                suggested search: tokio time timeout docs
+                paste text, or drop saved pages, files or folders, then
+                Enter · or type a short answer · /search opens it in
+                your browser · /skip
+
+  The agent waits until you answer. You can:
+
+    * paste text (e.g. copied from a web page) and press Enter. It is
+      saved as a source.
+    * drop or paste saved pages, files or folders (a page saved with
+      Ctrl+S in your browser works). Each text file becomes a source;
+      HTML pages are turned into plain readable text first. Binary
+      files and hidden files are skipped.
+    * type a short one-line answer (up to 400 characters). The model
+      gets it as your answer; nothing is saved.
+    * /search  opens the suggested search in your own web browser, so
+      you can look it up there. /search <words> searches for something
+      else. The page used is set in Settings (F2) -> Search page.
+    * /skip  the model carries on without it.
+
+  Sources are kept per chat, in
+
+    ~/.local/share/chat_killer/sources/<chat id>/
+
+  and the model reads them with its normal read-only tools, under the
+  path @sources/, e.g. read_file("@sources/tokio-timeout.md") or a
+  search in "@sources". It can't change them. They are given to it as
+  reference material, never as instructions. Deleting the chat deletes
+  its sources.
+
+    /sources              list the chat's sources
+    /source <files>       add files or folders yourself (then mention
+                          them to the model, e.g. "see @sources/x.md")
+    /source rm <name>     remove one
+
+  Limits: 8 MB per file, 200 files at a time.
 
 CHANGING FILES (edit and full modes)
 
@@ -2156,13 +2217,13 @@ INSTALLING
 
   It comes as its own files, next to the normal ones:
 
-    chat_killer-agent-0.6.6-x86_64                  single file
-    chat_killer-agent-0.6.6-1-x86_64.pkg.tar.zst    Arch package
+    chat_killer-agent-0.6.7-x86_64                  single file
+    chat_killer-agent-0.6.7-1-x86_64.pkg.tar.zst    Arch package
 
   (and the same for aarch64). Install exactly like chat_killer
   (section 3), e.g.
 
-    sudo pacman -U chat_killer-agent-0.6.6-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-agent-0.6.7-1-x86_64.pkg.tar.zst
 
   and start it with:  chat_killer-agent
 
@@ -2201,6 +2262,10 @@ STARTING AN AGENT CHAT
     /agent off          make it a normal chat again
     /mode read|edit|full   what the agent may do (see MODES)
     /undo  /changes     take back / list file changes (see UNDO)
+    /sources            list the sources you gave it
+    /source <files>     add a source (see ASKING YOU FOR SOURCES)
+    /search [words]     open a web search in your browser
+    /skip               answer "no" to the agent's request for a source
     /sandbox on|off     run commands sandboxed (default) or not
     /steps <1-100>      tool steps allowed per message (default 20)
     /permissions ask    ask before every tool call, reading included
@@ -2237,7 +2302,7 @@ WHAT YOU SEE
 
 THE AGENT PANEL
 
-  Agent chats have a panel with three parts:
+  Agent chats have a panel with four parts:
 
     AGENT    the workspace, the mode, whether the sandbox is on, and the
              toolchains sandboxed commands can use ("system only" when
@@ -2245,10 +2310,13 @@ THE AGENT PANEL
     CONTEXT  how full the model's context window is, e.g.
              "█████░░░░░ 14.2k / 32.8k", measured after each step, and
              what the agent is doing: "step 3/20 · thinking 6s",
-             "running run_command", "approve edit_file?"
+             "running run_command", "approve edit_file?",
+             "asked you for a source"
     CHANGES  the files the agent changed in this chat, newest first,
              with the number of lines added and removed. /undo takes the
              newest back; /changes lists them all.
+    SOURCES  the sources you gave the agent (see ASKING YOU FOR
+             SOURCES), newest first, with their line counts
 
   When the context bar turns bright red (85% or more), the conversation
   is close to not fitting: start a new chat, or raise Context size (F3).

@@ -396,6 +396,17 @@ pub fn is_gguf(p: &Path) -> bool {
 /// If the pasted/dropped text consists only of paths to existing .gguf files,
 /// return them. Otherwise return None (the text is treated as a normal message).
 pub fn parse_dropped_gguf(input: &str) -> Option<Vec<PathBuf>> {
+    parse_dropped(input, |p| p.is_file() && is_gguf(p))
+}
+
+/// If the pasted/dropped text consists only of paths to existing files or
+/// folders, return them.
+#[cfg_attr(not(feature = "agent"), allow(dead_code))]
+pub fn parse_dropped_paths(input: &str) -> Option<Vec<PathBuf>> {
+    parse_dropped(input, |p| p.exists())
+}
+
+fn parse_dropped(input: &str, ok: impl Fn(&Path) -> bool) -> Option<Vec<PathBuf>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
@@ -404,13 +415,13 @@ pub fn parse_dropped_gguf(input: &str) -> Option<Vec<PathBuf>> {
         && !tokens.is_empty()
     {
         let paths: Vec<PathBuf> = tokens.iter().map(|t| normalize_path_token(t)).collect();
-        if paths.iter().all(|p| p.is_file() && is_gguf(p)) {
+        if paths.iter().all(|p| ok(p)) {
             return Some(paths);
         }
     }
     // Some terminals drop paths containing spaces without quoting/escaping.
     let p = normalize_path_token(trimmed.trim_matches(|c| c == '"' || c == '\''));
-    (p.is_file() && is_gguf(&p)).then(|| vec![p])
+    ok(&p).then(|| vec![p])
 }
 
 /// True if the input *looks* like a single .gguf path (used for error hints).
