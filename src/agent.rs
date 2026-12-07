@@ -411,6 +411,8 @@ pub struct ToolCall {
 /// Find a tool call in a model reply. None: the reply is a final answer.
 /// Some(Err): the model tried to call a tool but the call is unusable.
 pub fn parse_call(reply: &str, mode: AgentMode) -> Option<Result<ToolCall, String>> {
+    let repaired = repair_call(reply);
+    let reply = repaired.as_deref().unwrap_or(reply);
     let start = reply.find(TOOL_OPEN)? + TOOL_OPEN.len();
     let rest = &reply[start..];
     let body = rest
@@ -428,6 +430,28 @@ pub fn parse_call(reply: &str, mode: AgentMode) -> Option<Result<ToolCall, Strin
             ))
         }
     }))
+}
+
+/// A reply whose call lost its opening `<tool_call>` (some formats and
+/// servers treat it as a hidden special token) but still ends in
+/// `</tool_call>` after a `{"name": ...}` object: the same reply with the
+/// opening tag put back. None if the reply needs no repair.
+pub fn repair_call(reply: &str) -> Option<String> {
+    if reply.contains(TOOL_OPEN) {
+        return None;
+    }
+    let before = &reply[..reply.find(TOOL_CLOSE)?];
+    let start = before.char_indices().find_map(|(i, c)| {
+        (c == '{'
+            && serde_json::from_str::<Value>(before[i..].trim())
+                .is_ok_and(|v| v.get("name").is_some_and(Value::is_string)))
+        .then_some(i)
+    })?;
+    Some(format!(
+        "{}{TOOL_OPEN}\n{}",
+        &reply[..start],
+        &reply[start..]
+    ))
 }
 
 fn parse_body(body: &str) -> Result<ToolCall, String> {
@@ -1780,6 +1804,23 @@ mod tests {
         );
         assert_eq!(text_before_call(r), "Let me look.");
         assert_eq!(parse_call("just an answer", AgentMode::Read), None);
+        // Qwen 4 through 0.6.6: the opening tag was hidden as a special token.
+        let lost = "{\"name\": \"list_dir\", \"arguments\": {\"path\": \".\"}}\n</tool_call>";
+        let call = parse_call(lost, AgentMode::Read).unwrap().unwrap();
+        assert_eq!(call.name, "list_dir");
+        assert_eq!(call.args, json!({"path": "."}));
+        assert_eq!(
+            repair_call(&format!("Let me look.\n{lost}")).unwrap(),
+            format!("Let me look.\n<tool_call>\n{lost}")
+        );
+        // Nothing to repair: a normal call, an answer, or braces that aren't a call.
+        assert_eq!(repair_call(r), None);
+        assert_eq!(repair_call("no call here"), None);
+        assert_eq!(repair_call("use {braces} like </tool_call> this"), None);
+        assert_eq!(
+            parse_call("use {braces} like </tool_call> this", AgentMode::Read),
+            None
+        );
         assert!(matches!(
             parse_call(
                 "<tool_call>{\"name\":\"nope\"}</tool_call>",

@@ -1645,6 +1645,12 @@ impl App {
             }
             let trimmed = m.content.trim_end().len();
             m.content.truncate(trimmed);
+            // A tool call that lost its opening tag gets it back, so it is
+            // shown, and sent back to the model, as a call.
+            #[cfg(feature = "agent")]
+            if agent && let Some(fixed) = crate::agent::repair_call(&m.content) {
+                m.content = fixed;
+            }
             empty = m.content.trim().is_empty();
             reply.clone_from(&m.content);
             if empty && m.role == Role::Assistant {

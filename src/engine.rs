@@ -961,6 +961,41 @@ impl Utf8Stream {
     }
 }
 
+/// Which generated tokens are shown: not the model's thinking, not the
+/// format's structural tokens, but everything inside a tool call.
+struct Visibility {
+    thinking: bool,
+    /// Inside a tool call every token belongs to the call: end-of-turn
+    /// markers don't end it, and nothing is hidden there.
+    in_call: bool,
+    think_start: Vec<LlamaToken>,
+    think_ends: Vec<LlamaToken>,
+    structural: Vec<LlamaToken>,
+    /// The token that starts a tool call: always shown, and it ends thinking.
+    call_start: Vec<LlamaToken>,
+}
+
+impl Visibility {
+    /// Whether `token` is hidden; updates the state.
+    fn hidden(&mut self, token: LlamaToken) -> bool {
+        if self.in_call {
+            false
+        } else if self.call_start.contains(&token) {
+            self.in_call = true;
+            self.thinking = false;
+            false
+        } else if self.think_start.contains(&token) {
+            self.thinking = true;
+            true
+        } else if self.thinking && self.think_ends.contains(&token) {
+            self.thinking = false;
+            true
+        } else {
+            self.thinking || self.structural.contains(&token)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generate(
     model: &LlamaModel,
@@ -983,7 +1018,7 @@ fn generate(
     let think_start = single_tokens(model, std::slice::from_ref(&prompt.think_start));
     let think_ends = single_tokens(model, &prompt.think_ends);
     let structural = single_tokens(model, &prompt.structural);
-    let mut thinking = !prompt.think_start.is_empty()
+    let thinking = !prompt.think_start.is_empty()
         && prompt
             .text
             .trim_end()
@@ -1054,6 +1089,21 @@ fn generate(
         Some(g) => Some(grammar_sampler(model, g, opts.trigger.as_deref())?),
     };
     let has_grammar = grammar.is_some();
+    // The token that starts a tool call (an agent step's trigger). Formats
+    // such as Qwen's list it as structural and as an end of thinking, but it
+    // must reach the reply, or the call is never recognised.
+    let call_start = match (&opts.trigger, has_grammar) {
+        (Some(t), true) => single_tokens(model, std::slice::from_ref(t)),
+        _ => Vec::new(),
+    };
+    let mut vis = Visibility {
+        thinking,
+        in_call: opts.raw,
+        think_start,
+        think_ends,
+        structural,
+        call_start,
+    };
     let mut sampler = build_sampler(model, p, grammar);
     if !has_grammar {
         // Lets the repeat penalty see the conversation. Not with a grammar:
@@ -1088,22 +1138,15 @@ fn generate(
         };
         // Inside a tool call every token belongs to the call: end-of-turn
         // markers don't end it, and nothing is hidden there.
-        let in_call =
-            opts.raw || (has_grammar && opts.trigger.as_deref().is_some_and(|t| reply.contains(t)));
-        if vocab.is_eog(token) || (!in_call && stop_tokens.contains(&token)) {
+        // (A trigger written as several tokens is found in the text.)
+        if has_grammar && opts.trigger.as_deref().is_some_and(|t| reply.contains(t)) {
+            vis.in_call = true;
+        }
+        if vocab.is_eog(token) || (!vis.in_call && stop_tokens.contains(&token)) {
             break;
         }
-        let hidden = if in_call {
-            false
-        } else if think_start.contains(&token) {
-            thinking = true;
-            true
-        } else if thinking && think_ends.contains(&token) {
-            thinking = false;
-            true
-        } else {
-            thinking || structural.contains(&token)
-        };
+        let hidden = vis.hidden(token);
+        let in_call = vis.in_call;
         let piece = if hidden {
             Vec::new()
         } else {
@@ -1236,6 +1279,83 @@ mod tests {
         );
         assert_eq!(kv_cache_type("q8_0"), KvCacheType::Q8_0);
         assert_eq!(kv_cache_type("bogus"), KvCacheType::F16);
+    }
+
+    #[test]
+    fn tool_call_start_is_never_hidden() {
+        let t = LlamaToken::new;
+        // 1 <think>  2 </think>  3 <tool_call>  4 </tool_call>  9 text
+        let new = |call_start: Vec<LlamaToken>| Visibility {
+            thinking: true,
+            in_call: false,
+            think_start: vec![t(1)],
+            think_ends: vec![t(2), t(3)],
+            structural: vec![t(1), t(2), t(3), t(4)],
+            call_start,
+        };
+        let shown = |v: &mut Visibility, toks: &[i32]| -> Vec<i32> {
+            toks.iter().copied().filter(|&k| !v.hidden(t(k))).collect()
+        };
+        // Thinking, then straight into a call (no </think>): the call is shown.
+        assert_eq!(shown(&mut new(vec![t(3)]), &[9, 9, 3, 9, 4]), [3, 9, 4]);
+        // Thinking, </think>, an answer, then a call.
+        assert_eq!(
+            shown(&mut new(vec![t(3)]), &[9, 2, 9, 3, 9, 4]),
+            [9, 3, 9, 4]
+        );
+        // Without a call start (a normal chat) the tag stays hidden, as before.
+        assert_eq!(shown(&mut new(Vec::new()), &[9, 2, 9, 3, 9, 4]), [9, 9]);
+    }
+
+    /// With Qwen 4's real tokenizer and template, a reply that thinks and then
+    /// calls a tool keeps its `<tool_call>`, and the thinking stays hidden.
+    ///   CHAT_KILLER_TEST_QWEN_MODEL=<model with Qwen 4's template> cargo test -- --ignored qwen_tool_call
+    #[test]
+    #[ignore]
+    #[cfg(feature = "agent")]
+    fn qwen_tool_call_keeps_its_tag() {
+        let path = PathBuf::from(
+            std::env::var("CHAT_KILLER_TEST_QWEN_MODEL").expect("set CHAT_KILLER_TEST_QWEN_MODEL"),
+        );
+        let mp = llama_cpp_2::model::params::LlamaModelParams::default().with_n_gpu_layers(0);
+        let model = LlamaModel::load_from_file(backend().unwrap(), &path, &mp).unwrap();
+        let msgs = [ChatMsg {
+            role: "user",
+            content: "what is in this folder?".into(),
+        }];
+        let p = format_prompt(&model, &msgs, "").unwrap();
+        assert!(
+            p.structural.iter().any(|s| s == "<tool_call>"),
+            "{:?}",
+            p.structural
+        );
+        let vocab = model.vocab();
+        let call = "{\"name\": \"list_dir\", \"arguments\": {\"path\": \".\"}}";
+        for reply in [
+            format!("I should list it.</think>\n\n<tool_call>\n{call}\n</tool_call>"),
+            format!("I should list it.\n<tool_call>\n{call}\n</tool_call>"),
+        ] {
+            let mut v = Visibility {
+                thinking: p.text.trim_end().ends_with(&p.think_start),
+                in_call: false,
+                think_start: single_tokens(&model, std::slice::from_ref(&p.think_start)),
+                think_ends: single_tokens(&model, &p.think_ends),
+                structural: single_tokens(&model, &p.structural),
+                call_start: single_tokens(&model, &["<tool_call>".to_string()]),
+            };
+            let mut shown = Vec::new();
+            for tok in vocab.tokenize(reply.as_bytes(), false, true) {
+                if !v.hidden(tok) {
+                    shown.extend(vocab.token_to_piece(tok, true, None));
+                }
+            }
+            let shown = String::from_utf8(shown).unwrap();
+            println!("shown: {shown:?}");
+            assert!(!shown.contains("should list"), "thinking shown: {shown:?}");
+            let parsed = crate::agent::parse_call(&shown, crate::session::AgentMode::Read);
+            assert_eq!(parsed.unwrap().unwrap().name, "list_dir");
+            assert!(shown.trim_start().starts_with("<tool_call>"), "{shown:?}");
+        }
     }
 
     /// The Thinking setting reaches a real template: Qwen 4's takes only
