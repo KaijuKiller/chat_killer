@@ -3,8 +3,7 @@
 An IRC-style terminal chat client for local LLMs. It is **one self-contained program**:
 llama.cpp is built in, so GGUF models run inside chat_killer itself, with no separate
 server to install or manage. It also works with **Ollama** models. The default colour
-theme, *entropy*, is red on black with square corners, matching Entropy_OS and tv_killer;
-five others are built in.
+theme, *entropy*, is red on black with square corners; five others are built in.
 
 ![chat_killer: an IRC-style chat with a local model, sessions and models in the sidebar](docs/screenshots/chat.png)
 

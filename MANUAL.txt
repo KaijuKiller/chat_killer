@@ -51,8 +51,8 @@ that run on your own computer. Its look and feel are modelled on classic
 IRC clients such as irssi: a topic bar at the top, a channel list on the
 left, timestamped "<nick> message" lines, a status bar, and a one-line input
 prompt at the bottom. The default colour theme, "entropy", is red on a warm
-near-black, the same palette as Entropy_OS and tv_killer; five other themes
-are built in. All frames have square corners.
+near-black; five other themes are built in. All frames have square
+corners.
 
 chat_killer is ONE SELF-CONTAINED PROGRAM. The llama.cpp inference engine
 is compiled into it, so there is no separate model server to install,
@@ -1113,7 +1113,7 @@ COLOUR THEMES
   colours and changes the accent colours (bars, borders, nicks,
   highlights and code blocks):
 
-    entropy    red on black, the Entropy_OS palette (the default;
+    entropy    red on black (the default;
                "crimson", the old name, still works)
     emerald    green
     cobalt     blue
