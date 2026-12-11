@@ -78,7 +78,17 @@ pub struct ServerSettings {
     /// The page /search opens in your browser; {} is replaced by the search
     /// terms. chat_killer itself never goes online.
     pub search_url: String,
+    /// What happens when a chat no longer fits in the context window:
+    /// "trim" leaves out the oldest messages, "summarise" has the model
+    /// summarise them first.
+    pub context_mode: String,
+    /// "summarise": summarise once the chat fills this much (percent) of
+    /// the room in the context window.
+    pub summarise_at: u64,
 }
+
+/// The ways of handling a full context window.
+pub const CONTEXT_MODES: [&str; 2] = ["trim", "summarise"];
 
 /// The default search page for /search.
 pub const SEARCH_URL: &str = "https://duckduckgo.com/?q={}";
@@ -104,6 +114,8 @@ impl Default for ServerSettings {
             mouse: true,
             agent_panel: "auto".into(),
             search_url: SEARCH_URL.into(),
+            context_mode: "trim".into(),
+            summarise_at: 80,
         }
     }
 }

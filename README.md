@@ -77,8 +77,10 @@ report anything that looks wrong.
   copies the last reply, and `/copy all` copies the whole session. Copying uses your
   terminal (OSC 52) plus wl-copy, xclip, xsel, pbcopy or PowerShell when available.
 - **Streaming replies** with tokens/sec, Esc to stop, `/retry` to regenerate. The engine
-  keeps the processed conversation cached, so follow-up messages start quickly. Older
-  history is trimmed to fit the context window.
+  keeps the processed conversation cached, so follow-up messages start quickly.
+- **Long chats keep fitting:** choose in Settings whether the oldest messages are trimmed, or
+  summarised by the model once the chat fills 80% of the context window (adjustable). The
+  summary is sent in their place; `/summary` shows it and `/compact` summarises now.
 
 ## Agent build: chat_killer-agent
 

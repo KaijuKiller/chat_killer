@@ -310,7 +310,7 @@ pub struct Section {
 }
 
 /// "27.9k" style token counts.
-fn fmt_tokens(n: u64) -> String {
+pub(crate) fn fmt_tokens(n: u64) -> String {
     match n {
         0..=999 => n.to_string(),
         1000..=999_999 => format!("{:.1}k", n as f64 / 1000.0).replace(".0k", "k"),
@@ -443,7 +443,9 @@ pub fn agent_sections(app: &mut App) -> Vec<Section> {
         })
     } else {
         generating.map(|g| {
-            if g.tokens == 0 {
+            if g.compact.is_some() {
+                format!("summarising older messages · {} tok", g.tokens)
+            } else if g.tokens == 0 {
                 format!("thinking {}s", g.started.elapsed().as_secs())
             } else {
                 format!("writing · {} tok", g.tokens)
@@ -1209,7 +1211,13 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         } else {
             format!(" (+{} turns)", g.remaining.len())
         };
-        let what = if g.tokens == 0 {
+        let what = if g.compact.is_some() {
+            format!(
+                "{} {who}summarising older messages · {} tok",
+                spinner(app),
+                g.tokens
+            )
+        } else if g.tokens == 0 {
             format!(
                 "{} {who}thinking {}s{more}",
                 spinner(app),
@@ -1979,6 +1987,8 @@ fn draw_help(f: &mut Frame, scroll: u16, area: Rect) {
                 ("/move <N>", "make this session number N"),
                 ("/delete  /clear", "delete / clear the session"),
                 ("/export", "write an IRC-style .log file"),
+                ("/compact", "summarise the older messages now"),
+                ("/summary [clear]", "show / remove this chat's summary"),
                 ("/nick <name>", "change your nick"),
                 ("/theme [name]", "list or switch colour themes"),
                 ("/quit", "exit (the model is unloaded)"),

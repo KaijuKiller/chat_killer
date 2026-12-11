@@ -795,11 +795,23 @@ For each reply, chat_killer sends:
 
 Notices and errors (the "-!-" lines) are never sent to the model.
 
-AUTOMATIC CONTEXT TRIMMING
+WHEN A CHAT GETS TOO LONG
 
 Long conversations would eventually overflow the model's context window.
-To prevent this, chat_killer works backwards from your latest message
-and includes older messages until a budget is used up:
+Settings (F2) -> "When a chat is full" chooses what happens then:
+
+  trim        (the default) leave out the oldest messages
+  summarise   have the model summarise the oldest messages, and send the
+              summary in their place
+
+Trimming is instant, but the model forgets what was left out. A summary
+takes a moment to write, but the model keeps the gist of the whole
+conversation.
+
+TRIMMING
+
+chat_killer works backwards from your latest message and includes older
+messages until a budget is used up:
 
   * It estimates about 3 bytes of text per token, plus 8 tokens per
     message (a deliberately cautious estimate).
@@ -812,6 +824,47 @@ and includes older messages until a budget is used up:
 
 Older messages that don't fit are left out of the request, but they stay
 in your log on screen and on disk.
+
+SUMMARISING
+
+With "summarise", before a reply chat_killer checks how full the chat
+would make the room in the context window (the same estimate as above).
+Once it passes "Summarise at" (default 80%), the loaded model first
+writes a summary of the older messages:
+
+    -*- the chat is getting too big for the context window — Qwen is
+        summarising 34 older messages first (Esc stops)
+    -*- summarised 34 older messages (~9.1k → ~420 tokens) — /summary
+        shows it
+
+and then replies as usual. The newest messages (about 30% of the room)
+are always kept word for word. From then on the summary is sent in place
+of the messages it covers. When the chat fills up again, the old summary
+and the next older messages are summarised together into a new one.
+
+  * The summary is saved with the chat. Your messages and the replies
+    all stay in your log; only what is sent to the model changes.
+  * The status bar shows "summarising older messages" meanwhile. Esc
+    stops it (and the reply that was waiting for it).
+  * If the summary fails, that reply trims instead, as before.
+  * A very long chat is summarised in a few rounds, since each round
+    must fit in the context window itself.
+  * Writing a summary takes about as long as a reply of a few hundred
+    words. Thinking is turned off for it.
+  * In agent chats, your first request is always sent word for word next
+    to the summary, with the list of files the agent changed, so the
+    agent can't lose track of its task.
+  * In multiplayer chats, the model whose turn it is writes the summary.
+  * Small models write rougher summaries. If the model starts to forget
+    things, /summary shows what it remembers.
+
+    /compact          summarise the older messages now
+    /summary          show the chat's summary
+    /summary clear    remove it (the full messages are used again, as
+                      far as they fit)
+
+Switching to "trim" leaves summaries unused but keeps them; switching
+back uses them again.
 
 Two consecutive messages from the same side (for example, two of your
 messages in a row after a failed reply) are joined into one. The
@@ -1085,6 +1138,18 @@ parameter menu (section 12).
       On or off (Enter or Space toggles it). Takes effect immediately.
       Needed for highlighting and copying with the mouse (section 15).
       Default: on
+
+  When a chat is full
+      What happens when a chat no longer fits in the context window:
+      trim (leave out the oldest messages) or summarise (the model
+      summarises them first). See "When a chat gets too long" in
+      section 8.
+      Default: trim
+
+  Summarise at (%)
+      With summarise: how full the room in the context window may get
+      before the older messages are summarised. 50 to 95.
+      Default: 80
 
   Agent panel  (chat_killer-agent only)
       Where agent chats show the agent panel (section 22): automatic,
@@ -1390,6 +1455,10 @@ SESSIONS
   /clear                     Delete all messages in the current session
                              (asks first).
   /export | log              Save the session as a .log text file.
+  /compact                   Summarise the older messages now
+                             (with Settings -> When a chat is full ->
+                             summarise).
+  /summary [clear]           Show or remove the chat's summary.
   /copy | yank [all | N]     Copy the last reply, the Nth most recent
                              reply, or the whole session (all).
 
@@ -1923,8 +1992,11 @@ Everything is broken and I want a fresh start
     built-in formats, then to ChatML.
   * Timestamps use local time on Linux and macOS, but UTC on Windows.
   * The token count and speed in the status bar are approximate.
-  * The context trimming estimate is cautious, not exact. It may leave
-    out a little more history than strictly needed.
+  * The context estimate (about 3 bytes per token) is cautious for
+    English text and code, not exact. It may leave out a little more
+    history than needed. Text that a model's tokenizer splits into
+    many more tokens can still overflow the context; the error then
+    says so. Raise Context size (F3) or start a new chat.
   * The input history is not saved between runs.
   * "Thinking" output is not shown, only the answer: both when a model
     sends it separately from the answer, and when its template marks a
