@@ -100,6 +100,14 @@ pub enum BackendEvent {
         gen_id: u64,
         tokens: u64,
     },
+    /// The context window filled up while the reply was being written
+    /// (`reply_tokens` so far, thinking included). Sent before the GenDone
+    /// with the error; the engine keeps the reply so that a request with
+    /// `GenOpts::resume` set to this `gen_id` can carry it on.
+    ContextFull {
+        gen_id: u64,
+        reply_tokens: u64,
+    },
     /// How much of the context window the conversation fills: `used`
     /// tokens of `size` (0 = size unknown).
     Usage {

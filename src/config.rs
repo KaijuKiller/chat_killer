@@ -150,6 +150,11 @@ pub struct ModelParams {
     /// `Config::token_ratio`, not with the parameters.
     #[serde(skip)]
     pub bytes_per_token: f64,
+    /// Tokens to keep free in the context window for the reply (0 = the
+    /// default, a quarter of it). Set from the model's measured reply
+    /// lengths, and for continuing a reply; not saved with the parameters.
+    #[serde(skip)]
+    pub reply_room: usize,
 }
 
 /// Bytes per token assumed before a model has been measured (cautious for
@@ -190,6 +195,7 @@ impl Default for ModelParams {
             thinking: String::new(),
             kv_cache: "f16".into(),
             bytes_per_token: 0.0,
+            reply_room: 0,
         }
     }
 }
@@ -226,6 +232,10 @@ pub struct Config {
     /// chats are fitted to the context window with its real tokenizer.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub token_ratio: BTreeMap<String, f64>,
+    /// How long each model's replies get, in tokens, thinking included (by
+    /// model key): a running estimate that follows long replies quickly.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub reply_tokens: BTreeMap<String, u64>,
 }
 
 impl Config {
@@ -251,7 +261,34 @@ impl Config {
             .map(|m| m.params.clone())
             .unwrap_or_default();
         p.bytes_per_token = self.token_ratio.get(&key).copied().unwrap_or(0.0);
+        // Room for replies as long as this model's tend to be, with a
+        // margin (the context code keeps it between a quarter and half).
+        let ctx = if p.ctx_size > 0 {
+            p.ctx_size as usize
+        } else {
+            4096
+        };
+        p.reply_room = self
+            .reply_tokens
+            .get(&key)
+            .map_or(0, |&n| ((n as usize).saturating_mul(5) / 4).min(ctx / 2));
         p
+    }
+
+    /// Fold the length of a reply (in tokens, thinking included) into the
+    /// model's estimate: longer replies count at once by half the difference,
+    /// shorter ones bring it down slowly. Returns whether it changed.
+    pub fn note_reply(&mut self, source: &ModelSource, tokens: u64) -> bool {
+        if tokens == 0 {
+            return false;
+        }
+        let key = source.key();
+        let new = match self.reply_tokens.get(&key) {
+            Some(&old) if tokens > old => old + (tokens - old).div_ceil(2),
+            Some(&old) => old - (old - tokens) / 10,
+            None => tokens,
+        };
+        self.reply_tokens.insert(key, new) != Some(new)
     }
 
     /// Fold a new measurement of a model's bytes per token into the saved

@@ -257,6 +257,7 @@ fn selftest(model: &std::path::Path) -> ExitCode {
             stop: vec![agent::TOOL_CLOSE.into()],
             special: true,
             raw: true,
+            resume: None,
         };
         let p = config::ModelParams {
             max_tokens: 1024,

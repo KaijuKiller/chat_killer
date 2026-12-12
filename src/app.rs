@@ -108,7 +108,33 @@ pub struct Generation {
     pub recalibrated: bool,
     /// This request already is a second try after a prompt that didn't fit.
     pub retried: bool,
+    /// Tokens of the prompt (built-in engine), and of prompt and reply so
+    /// far: for measuring how long the model's replies get.
+    pub prompt_tokens: Option<u64>,
+    pub used: Option<u64>,
+    /// The context window filled mid-reply after this many reply tokens,
+    /// and the engine kept the reply to carry it on.
+    pub context_full: Option<u64>,
+    /// How many times this reply was carried on after filling the window.
+    pub continued: u8,
 }
+
+/// A reply that filled the context window, set aside while room is made
+/// for it (older messages summarised or left out), then carried on.
+pub struct ResumeReply {
+    pub session_id: String,
+    /// The request that wrote it (the engine keeps its tokens under this id).
+    pub gen_id: u64,
+    pub speaker: ModelSource,
+    /// The reply as shown so far.
+    pub msg: Message,
+    /// Its tokens so far, thinking included.
+    pub tokens: usize,
+    pub continued: u8,
+}
+
+/// How often one reply is carried on after filling the context window.
+const MAX_CONTINUES: u8 = 3;
 
 /// Bytes of text and number of messages in a request.
 fn request_size(msgs: &[ChatMsg]) -> (usize, usize) {
@@ -277,6 +303,8 @@ pub struct App {
     agent_rx: Receiver<AgentResult>,
     /// A /deps check or import running in the background.
     pub deps_job: Option<DepsJob>,
+    /// A reply waiting to be carried on once there is room for it.
+    pub resume: Option<ResumeReply>,
     #[cfg_attr(not(feature = "agent"), allow(dead_code))]
     agent_ticket: u64,
     /// The file change shown in the approval window.
@@ -370,6 +398,7 @@ impl App {
             agent_tx,
             agent_rx,
             deps_job: None,
+            resume: None,
             agent_ticket: 0,
             #[cfg(feature = "agent")]
             pending_change: None,
@@ -598,6 +627,7 @@ impl App {
                 let Some(g) = self.generation.as_mut().filter(|g| g.id == gen_id) else {
                     return;
                 };
+                g.prompt_tokens = Some(tokens);
                 let (bytes, msgs) = g.sent;
                 let text_tokens = (tokens as usize).saturating_sub(8 * msgs);
                 // Short prompts are mostly template, too little to measure.
@@ -617,10 +647,19 @@ impl App {
             BackendEvent::Usage { gen_id, used, size } => {
                 if let Some(g) = self
                     .generation
-                    .as_ref()
+                    .as_mut()
                     .filter(|g| g.id == gen_id && g.compact.is_none())
                 {
+                    g.used = Some(used);
                     self.usage.insert(g.session_id.clone(), (used, size));
+                }
+            }
+            BackendEvent::ContextFull {
+                gen_id,
+                reply_tokens,
+            } => {
+                if let Some(g) = self.generation.as_mut().filter(|g| g.id == gen_id) {
+                    g.context_full = Some(reply_tokens);
                 }
             }
             BackendEvent::GenDone { gen_id, error } => {
@@ -1657,8 +1696,37 @@ impl App {
     }
 
     /// The request context for `speaker`'s next reply in session `idx`.
+    /// The parameters for `speaker`'s turn in session `idx`: with room for
+    /// the reply waiting to be carried on there, if any.
+    fn turn_params(&self, idx: usize, speaker: &ModelSource) -> ModelParams {
+        let mut p = self.cfg.params_for(speaker);
+        if let Some(r) = self.resume_for(idx, speaker) {
+            let (ctx, _) = context_budget(&p);
+            p.reply_room = p.reply_room.max(r.tokens + ctx / 4);
+        }
+        p
+    }
+
+    fn resume_for(&self, idx: usize, speaker: &ModelSource) -> Option<&ResumeReply> {
+        self.resume
+            .as_ref()
+            .filter(|r| r.session_id == self.sessions[idx].id && &r.speaker == speaker)
+    }
+
+    /// Put a reply that was set aside back in its chat (it won't be carried
+    /// on after all).
+    fn restore_resume(&mut self) {
+        let Some(r) = self.resume.take() else {
+            return;
+        };
+        if let Some(si) = self.sessions.iter().position(|s| s.id == r.session_id) {
+            self.sessions[si].push(r.msg);
+            self.save_session_idx(si);
+        }
+    }
+
     fn turn_context(&self, idx: usize, speaker: &ModelSource) -> (Vec<ChatMsg>, GenOpts) {
-        let params = self.cfg.params_for(speaker);
+        let params = self.turn_params(idx, speaker);
         let session = &self.sessions[idx];
         let use_summary = self.summarising();
         #[cfg_attr(not(feature = "agent"), allow(unused_mut))]
@@ -1706,7 +1774,7 @@ impl App {
         });
         plan_compaction(
             &self.sessions[idx],
-            &self.cfg.params_for(speaker),
+            &self.turn_params(idx, speaker),
             system_cost,
             self.cfg.server.summarise_at,
             force,
@@ -1730,8 +1798,14 @@ impl App {
         {
             return;
         }
-        let params = self.cfg.params_for(&speaker);
-        let (ctx, opts) = self.turn_context(idx, &speaker);
+        let params = self.turn_params(idx, &speaker);
+        let (ctx, mut opts) = self.turn_context(idx, &speaker);
+        let resume = self
+            .resume_for(idx, &speaker)
+            .is_some()
+            .then(|| self.resume.take())
+            .flatten();
+        opts.resume = resume.as_ref().map(|r| r.gen_id);
         // Agent steps always get room for a whole tool call.
         let mut params = params;
         if let Some(ag) = &self.sessions[idx].agent {
@@ -1750,9 +1824,19 @@ impl App {
             .chat(&speaker, ctx, &params, &self.cfg.server, opts)
         {
             Ok(id) => {
-                let mut msg =
-                    Message::new(Role::Assistant, "", Some(self.cfg.display_name(&speaker)));
-                msg.model = Some(speaker.key());
+                let continued = resume.as_ref().map_or(0, |r| r.continued);
+                let msg = match resume {
+                    Some(r) => r.msg,
+                    None => {
+                        let mut msg = Message::new(
+                            Role::Assistant,
+                            "",
+                            Some(self.cfg.display_name(&speaker)),
+                        );
+                        msg.model = Some(speaker.key());
+                        msg
+                    }
+                };
                 let mi = self.sessions[idx].push(msg);
                 self.generation = Some(Generation {
                     id,
@@ -1768,9 +1852,18 @@ impl App {
                     sent,
                     recalibrated: false,
                     retried: false,
+                    prompt_tokens: None,
+                    used: None,
+                    context_full: None,
+                    continued,
                 });
             }
-            Err(e) => self.error(e),
+            Err(e) => {
+                if let Some(r) = resume {
+                    self.sessions[idx].push(r.msg);
+                }
+                self.error(e);
+            }
         }
         self.save_session_idx(idx);
     }
@@ -1837,6 +1930,10 @@ impl App {
             sent,
             recalibrated: false,
             retried: false,
+            prompt_tokens: None,
+            used: None,
+            context_full: None,
+            continued: 0,
         });
         self.save_session_idx(idx);
         Ok(())
@@ -1858,6 +1955,7 @@ impl App {
         let failed = if stopped {
             self.sessions[si].push(Message::new(Role::Notice, "summarising stopped", None));
             self.save_session_idx(si);
+            self.restore_resume();
             return;
         } else if let Some(e) = error {
             Some(e)
@@ -1925,6 +2023,7 @@ impl App {
             return;
         }
         if !self.backend.is_ready_src(&g.speaker) {
+            self.restore_resume();
             return self.notice("the model is no longer loaded");
         }
         self.start_turn_after(si, g.speaker, g.remaining, round);
@@ -2165,6 +2264,56 @@ impl App {
         self.backend.gen_finished(g.id);
         if let Some(c) = g.compact.take() {
             return self.finish_compaction(g, c, error, stopped);
+        }
+        // How long the model's replies get (built-in engine; a reply that was
+        // stopped, or that is carried on, says nothing about that yet).
+        if !stopped
+            && (g.context_full.is_none() || g.continued >= MAX_CONTINUES)
+            && let (Some(prompt), Some(used)) = (g.prompt_tokens, g.used)
+            && self.cfg.note_reply(&g.speaker, used.saturating_sub(prompt))
+        {
+            self.save_config();
+        }
+        // The context window filled up mid-reply: make room (summarise or
+        // leave out older messages, as set), then carry the reply on.
+        if !stopped
+            && error.is_some()
+            && let Some(tokens) = g.context_full
+            && g.continued < MAX_CONTINUES
+            && let Some(si) = self.sessions.iter().position(|s| s.id == g.session_id)
+            && self.sessions[si]
+                .messages
+                .get(g.msg_index)
+                .is_some_and(|m| m.role == Role::Assistant)
+        {
+            let msg = self.sessions[si].messages.remove(g.msg_index);
+            let how = if self.summarising() {
+                "summarising older messages"
+            } else {
+                "leaving out older messages"
+            };
+            self.sessions[si].push(Message::new(
+                Role::Notice,
+                format!(
+                    "{}'s reply filled the context window ({} tokens so far) — {how} to make room, then it carries on",
+                    self.cfg.display_name(&g.speaker),
+                    crate::ui::fmt_tokens(tokens)
+                ),
+                None,
+            ));
+            self.resume = Some(ResumeReply {
+                session_id: g.session_id.clone(),
+                gen_id: g.id,
+                speaker: g.speaker.clone(),
+                msg,
+                tokens: tokens as usize,
+                continued: g.continued + 1,
+            });
+            self.start_turn_after(si, g.speaker, g.remaining, 0);
+            if let Some(next) = &mut self.generation {
+                next.agent_step = g.agent_step;
+            }
+            return;
         }
         // The prompt didn't fit because the model's tokenizer makes more
         // tokens than estimated: now that it's measured, fit the chat again.
@@ -3842,6 +3991,7 @@ fn agent_opts(speaker: &ModelSource, mode: crate::session::AgentMode) -> GenOpts
         stop: vec![TOOL_CLOSE.to_string()],
         special: true,
         raw: force,
+        resume: None,
     }
 }
 
@@ -3894,11 +4044,14 @@ fn context_budget(p: &ModelParams) -> (usize, usize) {
     } else {
         4096
     };
-    let reserve = if p.max_tokens > 0 {
+    let base = if p.max_tokens > 0 {
         (p.max_tokens as usize).min(ctx / 2)
     } else {
         ctx / 4
     };
+    // More for models that write long replies, or to continue a reply that
+    // filled the window; the chat keeps at least a little room.
+    let reserve = base.max(p.reply_room.min(ctx.saturating_sub(512)));
     (ctx, reserve)
 }
 
@@ -5748,6 +5901,10 @@ mod tests {
             sent: (0, 0),
             recalibrated: false,
             retried: false,
+            prompt_tokens: None,
+            used: None,
+            context_full: None,
+            continued: 0,
         });
         let n = app.sessions[si].messages.len();
         app.handle_backend(BackendEvent::Token {
@@ -5889,6 +6046,172 @@ mod tests {
         );
         app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With a real model that never stops (random weights), every reply
+    /// fills the context window: room is made and the reply carried on, in
+    /// the same message, until it can't be any more.
+    /// CHAT_KILLER_TEST_MODEL=/path/to/model.gguf
+    #[test]
+    #[ignore]
+    fn carries_on_replies_that_fill_the_window() {
+        let Ok(model) = std::env::var("CHAT_KILLER_TEST_MODEL") else {
+            return;
+        };
+        for mode in ["summarise", "trim"] {
+            let root =
+                std::env::temp_dir().join(format!("ck-app-carry-{mode}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let paths = Paths {
+                config: root.join("config.json"),
+                sessions: root.join("sessions"),
+                logs: root.join("logs"),
+                engine_log: root.join("engine.log"),
+                ollama_log: root.join("ollama.log"),
+                root: root.clone(),
+            };
+            std::fs::create_dir_all(&paths.sessions).unwrap();
+            let mut app = App::new(paths);
+            app.cfg.server.context_mode = mode.into();
+            let src = ModelSource::Gguf(model.clone().into());
+            app.cfg.models.insert(
+                src.key(),
+                crate::config::SavedModel {
+                    source: src.clone(),
+                    params: ModelParams {
+                        ctx_size: 2048,
+                        max_tokens: -1,
+                        ..Default::default()
+                    },
+                    last_used: 0,
+                },
+            );
+            app.do_load(src.clone());
+            let pump = |app: &mut App, until: &dyn Fn(&App) -> bool| {
+                let t = Instant::now();
+                while !until(app) && t.elapsed() < Duration::from_secs(600) {
+                    app.drain_backend();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(until(app), "timed out");
+            };
+            pump(&mut app, &|a| a.backend.is_ready_src(&src));
+            let si = app.current;
+            for i in 0..6 {
+                app.sessions[si].push(Message::new(
+                    Role::User,
+                    format!(
+                        "Question {i}: tell me about the river towns and their bridges. {}",
+                        "Please give examples. ".repeat(3)
+                    ),
+                    Some("john".into()),
+                ));
+                app.sessions[si].push(Message::new(
+                    Role::Assistant,
+                    format!(
+                        "Answer {i}: the towns grew around their bridges. {}",
+                        "Merchants carried grain downstream. ".repeat(3)
+                    ),
+                    Some("tiny".into()),
+                ));
+            }
+            app.send_message("and one more question".into());
+            // Watch the reply grow across the carry-ons.
+            let mut lengths: Vec<usize> = Vec::new();
+            let t = Instant::now();
+            while (app.generation.is_some() || app.pending.is_some() || app.resume.is_some())
+                && t.elapsed() < Duration::from_secs(600)
+            {
+                app.drain_backend();
+                if let Some(g) = &app.generation
+                    && g.compact.is_none()
+                    && let Some(m) = app.sessions[si].messages.get(g.msg_index)
+                {
+                    let n = m.content.len();
+                    if lengths.last().is_none_or(|&l| n > l) {
+                        lengths.push(n);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let s = &app.sessions[si];
+            let log: Vec<String> = s
+                .messages
+                .iter()
+                .skip(13)
+                .map(|m| format!("{:?}: {}", m.role, util::truncate_chars(&m.content, 140)))
+                .collect();
+            let carried = s
+                .messages
+                .iter()
+                .filter(|m| {
+                    m.role == Role::Notice && m.content.contains("filled the context window")
+                })
+                .count();
+            assert!(carried >= 1, "{mode}: {log:#?}");
+            // One reply message, not one per carry-on.
+            let asked = s
+                .messages
+                .iter()
+                .position(|m| m.content == "and one more question")
+                .unwrap();
+            let replies = s.messages[asked..]
+                .iter()
+                .filter(|m| m.role == Role::Assistant)
+                .count();
+            assert_eq!(replies, 1, "{mode}: {log:#?}");
+            if mode == "summarise" {
+                assert!(s.summary.is_some(), "{log:#?}");
+            }
+            // It never stops by itself, so in the end it can't be carried on.
+            assert_eq!(
+                s.messages.last().unwrap().role,
+                Role::Error,
+                "{mode}: {log:#?}"
+            );
+            assert!(app.resume.is_none());
+            eprintln!("{mode}: carried on {carried} times\n{log:#?}");
+            app.shutdown();
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn reply_room() {
+        let p = |max_tokens: i64, reply_room: usize| ModelParams {
+            ctx_size: 32000,
+            max_tokens,
+            reply_room,
+            ..Default::default()
+        };
+        assert_eq!(context_budget(&p(-1, 0)), (32000, 8000));
+        assert_eq!(context_budget(&p(-1, 12000)).1, 12000);
+        assert_eq!(context_budget(&p(2000, 0)).1, 2000);
+        // Carrying on a long reply may take nearly all of it.
+        assert_eq!(context_budget(&p(-1, 40000)).1, 31488);
+        // Measured replies: followed quickly upwards, slowly downwards,
+        // and at most half the window.
+        let mut cfg = crate::config::Config::default();
+        let src = ModelSource::Gguf("/m/q.gguf".into());
+        cfg.models.insert(
+            src.key(),
+            crate::config::SavedModel {
+                source: src.clone(),
+                params: p(-1, 0),
+                last_used: 0,
+            },
+        );
+        assert_eq!(cfg.params_for(&src).reply_room, 0);
+        assert!(cfg.note_reply(&src, 4000));
+        assert_eq!(cfg.params_for(&src).reply_room, 5000);
+        assert!(cfg.note_reply(&src, 20000));
+        assert_eq!(cfg.reply_tokens[&src.key()], 12000);
+        assert_eq!(cfg.params_for(&src).reply_room, 15000);
+        assert!(cfg.note_reply(&src, 2000));
+        assert_eq!(cfg.reply_tokens[&src.key()], 11000);
+        cfg.note_reply(&src, 90000);
+        assert_eq!(cfg.params_for(&src).reply_room, 16000);
+        assert!(!cfg.note_reply(&src, 0));
     }
 
     #[test]
