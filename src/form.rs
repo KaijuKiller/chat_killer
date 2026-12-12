@@ -521,6 +521,7 @@ pub fn params_from(f: &Form) -> ModelParams {
         threads: f.int("threads"),
         thinking: f.get("thinking").to_string(),
         kv_cache: f.get("kv_cache").to_string(),
+        bytes_per_token: 0.0,
     }
 }
 
@@ -647,6 +648,25 @@ pub fn settings_fields(s: &ServerSettings, gpus: &[GpuInfo], locked: bool) -> Ve
             Kind::Bool,
             "Click, scroll, drag to highlight and copy. Off = use your terminal's own selection.",
         ),
+        Field::new(
+            "context_mode",
+            "When a chat is full",
+            &s.context_mode,
+            Kind::Choice(
+                crate::config::CONTEXT_MODES
+                    .iter()
+                    .map(|m| (m.to_string(), context_mode_label(m).to_string()))
+                    .collect(),
+            ),
+            "Trim leaves the oldest messages out. Summarise has the model summarise them first (takes a moment).",
+        ),
+        Field::new(
+            "summarise_at",
+            "Summarise at (%)",
+            s.summarise_at,
+            Kind::Int { min: 50, max: 95 },
+            "With Summarise: how full the context may get before older messages are summarised.",
+        ),
     ];
     if cfg!(feature = "agent") {
         fields.push(Field::new(
@@ -670,6 +690,13 @@ pub fn settings_fields(s: &ServerSettings, gpus: &[GpuInfo], locked: bool) -> Ve
         ));
     }
     fields
+}
+
+fn context_mode_label(m: &str) -> &'static str {
+    match m {
+        "summarise" => "summarise older messages",
+        _ => "trim (leave out the oldest)",
+    }
 }
 
 fn agent_panel_label(p: &str) -> &'static str {
@@ -714,5 +741,10 @@ pub fn settings_from(f: &Form) -> ServerSettings {
             "" => crate::config::SEARCH_URL.into(),
             u => u.to_string(),
         },
+        context_mode: match f.get("context_mode") {
+            "summarise" => "summarise".into(),
+            _ => "trim".into(),
+        },
+        summarise_at: (f.int("summarise_at").clamp(50, 95)) as u64,
     }
 }

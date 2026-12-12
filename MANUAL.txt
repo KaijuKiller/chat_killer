@@ -5,7 +5,7 @@
                      An IRC-style terminal chat client for
                         local large language models
 
-                              User Manual  -  v0.6.7
+                              User Manual  -  v0.6.8
 
 ================================================================================
 
@@ -40,6 +40,7 @@ CONTENTS
   20.  Known Limitations
   21.  Quick Reference Card
   22.  Agent Chats (chat_killer-agent)
+  23.  Checking a Project's Dependencies (/deps)
 
 
 ================================================================================
@@ -166,8 +167,8 @@ WHICH DOWNLOAD?
   Each comes in two forms with exactly the same contents. Use whichever
   you like:
 
-    chat_killer-0.6.7-x86_64                  the single-file version
-    chat_killer-0.6.7-1-x86_64.pkg.tar.zst    the Arch Linux package
+    chat_killer-0.6.8-x86_64                  the single-file version
+    chat_killer-0.6.8-1-x86_64.pkg.tar.zst    the Arch Linux package
 
 WHAT'S INSIDE
 
@@ -187,13 +188,13 @@ WHAT'S INSIDE
 
 OPTION A: THE SINGLE FILE
 
-    chmod +x chat_killer-0.6.7-x86_64
-    ./chat_killer-0.6.7-x86_64
+    chmod +x chat_killer-0.6.8-x86_64
+    ./chat_killer-0.6.8-x86_64
 
   That's all. To run it as "chat_killer" from anywhere, copy it into a
   folder on your PATH:
 
-    install -m755 chat_killer-0.6.7-x86_64 ~/.local/bin/chat_killer
+    install -m755 chat_killer-0.6.8-x86_64 ~/.local/bin/chat_killer
 
   How it works: the file is a small launcher with the real program and
   its libraries packed inside. On the first run of each version it
@@ -212,7 +213,7 @@ OPTION A: THE SINGLE FILE
 
   To start it from your applications menu, run once:
 
-    ./chat_killer-0.6.7-x86_64 --install-desktop
+    ./chat_killer-0.6.8-x86_64 --install-desktop
 
   This adds a menu entry and icon for you only, in
   ~/.local/share/applications and ~/.local/share/icons, pointing at the
@@ -222,7 +223,7 @@ OPTION A: THE SINGLE FILE
 
 OPTION B: THE ARCH LINUX PACKAGE
 
-    sudo pacman -U chat_killer-0.6.7-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-0.6.8-1-x86_64.pkg.tar.zst
 
   This installs (and pacman tracks):
 
@@ -795,14 +796,28 @@ For each reply, chat_killer sends:
 
 Notices and errors (the "-!-" lines) are never sent to the model.
 
-AUTOMATIC CONTEXT TRIMMING
+WHEN A CHAT GETS TOO LONG
 
 Long conversations would eventually overflow the model's context window.
-To prevent this, chat_killer works backwards from your latest message
-and includes older messages until a budget is used up:
+Settings (F2) -> "When a chat is full" chooses what happens then:
 
-  * It estimates about 3 bytes of text per token, plus 8 tokens per
-    message (a deliberately cautious estimate).
+  trim        (the default) leave out the oldest messages
+  summarise   have the model summarise the oldest messages, and send the
+              summary in their place
+
+Trimming is instant, but the model forgets what was left out. A summary
+takes a moment to write, but the model keeps the gist of the whole
+conversation.
+
+TRIMMING
+
+chat_killer works backwards from your latest message and includes older
+messages until a budget is used up:
+
+  * It estimates the tokens each message takes: its bytes divided by
+    the model's bytes per token, plus 8 per message. Until a model is
+    measured it assumes 3 bytes per token, which is cautious for
+    English text and code (see MEASURING THE TOKENIZER below).
   * It leaves room for the reply: the Max tokens value (up to half the
     context), or a quarter of the context if Max tokens is unlimited.
   * The system prompt and nickname count against the budget too.
@@ -812,6 +827,67 @@ and includes older messages until a budget is used up:
 
 Older messages that don't fit are left out of the request, but they stay
 in your log on screen and on disk.
+
+MEASURING THE TOKENIZER
+
+Models split text into tokens differently: some fit 4 bytes or more into
+a token, others (and other languages) far fewer. With the built-in
+engine, chat_killer measures each model after every request: the real
+number of tokens the prompt came to, against its size in bytes. The
+estimate then uses that model's own ratio, with a 15% margin.
+
+  * It adapts at once when a model makes more tokens than expected, and
+    only slowly when it makes fewer, so a chat doesn't suddenly
+    overflow.
+  * If a reply is refused because the chat didn't fit, the chat is
+    fitted again once with the new measurement:
+      -*- Qwen splits text into more tokens than expected — fitting the
+          chat again
+  * The measurements are kept per model in config.json ("token_ratio")
+    and survive restarts. Deleting the entry starts over.
+  * Ollama models aren't measured (Ollama doesn't report a usable
+    count); they keep the 3 bytes-per-token estimate.
+
+SUMMARISING
+
+With "summarise", before a reply chat_killer checks how full the chat
+would make the room in the context window (the same estimate as above).
+Once it passes "Summarise at" (default 80%), the loaded model first
+writes a summary of the older messages:
+
+    -*- the chat is getting too big for the context window — Qwen is
+        summarising 34 older messages first (Esc stops)
+    -*- summarised 34 older messages (~9.1k → ~420 tokens) — /summary
+        shows it
+
+and then replies as usual. The newest messages (about 30% of the room)
+are always kept word for word. From then on the summary is sent in place
+of the messages it covers. When the chat fills up again, the old summary
+and the next older messages are summarised together into a new one.
+
+  * The summary is saved with the chat. Your messages and the replies
+    all stay in your log; only what is sent to the model changes.
+  * The status bar shows "summarising older messages" meanwhile. Esc
+    stops it (and the reply that was waiting for it).
+  * If the summary fails, that reply trims instead, as before.
+  * A very long chat is summarised in a few rounds, since each round
+    must fit in the context window itself.
+  * Writing a summary takes about as long as a reply of a few hundred
+    words. Thinking is turned off for it.
+  * In agent chats, your first request is always sent word for word next
+    to the summary, with the list of files the agent changed, so the
+    agent can't lose track of its task.
+  * In multiplayer chats, the model whose turn it is writes the summary.
+  * Small models write rougher summaries. If the model starts to forget
+    things, /summary shows what it remembers.
+
+    /compact          summarise the older messages now
+    /summary          show the chat's summary
+    /summary clear    remove it (the full messages are used again, as
+                      far as they fit)
+
+Switching to "trim" leaves summaries unused but keeps them; switching
+back uses them again.
 
 Two consecutive messages from the same side (for example, two of your
 messages in a row after a failed reply) are joined into one. The
@@ -1085,6 +1161,18 @@ parameter menu (section 12).
       On or off (Enter or Space toggles it). Takes effect immediately.
       Needed for highlighting and copying with the mouse (section 15).
       Default: on
+
+  When a chat is full
+      What happens when a chat no longer fits in the context window:
+      trim (leave out the oldest messages) or summarise (the model
+      summarises them first). See "When a chat gets too long" in
+      section 8.
+      Default: trim
+
+  Summarise at (%)
+      With summarise: how full the room in the context window may get
+      before the older messages are summarised. 50 to 95.
+      Default: 80
 
   Agent panel  (chat_killer-agent only)
       Where agent chats show the agent panel (section 22): automatic,
@@ -1390,8 +1478,22 @@ SESSIONS
   /clear                     Delete all messages in the current session
                              (asks first).
   /export | log              Save the session as a .log text file.
+  /compact                   Summarise the older messages now
+                             (with Settings -> When a chat is full ->
+                             summarise).
+  /summary [clear]           Show or remove the chat's summary.
   /copy | yank [all | N]     Copy the last reply, the Nth most recent
                              reply, or the whole session (all).
+
+DEPENDENCIES (section 23)
+
+  /deps [folder]             Check a project's lockfiles against the
+                             advisories you imported (agent chats: the
+                             workspace by default).
+  /deps import <file>        Import advisories: an OSV all.zip, a
+                             folder or .json file, or pasted JSON.
+  /deps db                   List the imported advisories.
+  /deps clear [ecosystem]    Remove them (all, or one ecosystem).
 
 OTHER
 
@@ -1596,6 +1698,10 @@ CONTENTS
       Output of the private Ollama server, if chat_killer started one
       (section 6.2). Started fresh each time that server starts.
 
+  advisories/<ecosystem>.json
+      Security advisories you imported with /deps import (section 23),
+      one file per ecosystem. Safe to delete; /deps clear does the same.
+
 PROGRAM FILES (separate from your data)
 
   Single-file version: unpacked into ~/.cache/chat_killer/ (or
@@ -1737,7 +1843,7 @@ STOPPING A REPLY
     The model is newer than the llama.cpp built into your chat_killer:
     either its architecture or the way its tokenizer splits text. The
     version "chat_killer --version" shows which llama.cpp it has, e.g.
-    "chat_killer 0.6.7 (llama.cpp 8b8de44)". Brand-new model families
+    "chat_killer 0.6.8 (llama.cpp 8b8de44)". Brand-new model families
     need a chat_killer built with a newer llama.cpp; until then, run the
     model through Ollama if Ollama already supports it. (0.4.1 added
     Inkling 2; 0.6.4 added Qwen 4.)
@@ -1923,9 +2029,14 @@ Everything is broken and I want a fresh start
     built-in formats, then to ChatML.
   * Timestamps use local time on Linux and macOS, but UTC on Windows.
   * The token count and speed in the status bar are approximate.
-  * The context trimming estimate is cautious, not exact. It may leave
-    out a little more history than strictly needed.
+  * The context estimate is cautious, not exact: it may leave out a
+    little more history than needed. A single message bigger than the
+    whole context window can't be fitted; the error then says so.
+    Raise Context size (F3) or start a new chat.
   * The input history is not saved between runs.
+  * /deps only knows the advisories you imported, as of the day you
+    downloaded them, and only checks versions pinned in a lockfile
+    (section 23). It is a first check, not a full audit.
   * "Thinking" output is not shown, only the answer: both when a model
     sends it separately from the answer, and when its template marks a
     thinking section (Inkling 2). Models that write their thinking as
@@ -1963,6 +2074,7 @@ Everything is broken and I want a fresh start
   AGENT CHAT             /agent <folder>  (chat_killer-agent only, section 22)
   AGENT PANEL            Ctrl+T hides / shows, F2 -> Agent panel places it
   AGENT SOURCES          /search, /skip, /sources, /source <files>
+  CHECK DEPENDENCIES     /deps <folder>, /deps import <all.zip>  (section 23)
 
 
 ================================================================================
@@ -2217,13 +2329,13 @@ INSTALLING
 
   It comes as its own files, next to the normal ones:
 
-    chat_killer-agent-0.6.7-x86_64                  single file
-    chat_killer-agent-0.6.7-1-x86_64.pkg.tar.zst    Arch package
+    chat_killer-agent-0.6.8-x86_64                  single file
+    chat_killer-agent-0.6.8-1-x86_64.pkg.tar.zst    Arch package
 
   (and the same for aarch64). Install exactly like chat_killer
   (section 3), e.g.
 
-    sudo pacman -U chat_killer-agent-0.6.7-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-agent-0.6.8-1-x86_64.pkg.tar.zst
 
   and start it with:  chat_killer-agent
 
@@ -2424,6 +2536,128 @@ TROUBLESHOOTING AGENT CHATS
   CHAT_KILLER_AGENT_FORCE_TOOLS=1 set, every step is forced to be a tool
   call. It's useful for trying the loop and approvals with a model that
   doesn't call tools itself. Don't use it for real work.
+
+
+================================================================================
+ 23. CHECKING A PROJECT'S DEPENDENCIES (/deps)
+================================================================================
+
+/deps checks the packages a project uses against a list of known security
+problems ("advisories"), WITHOUT going online. It works in both programs
+and in any chat; nothing is sent to the model.
+
+chat_killer never downloads anything itself. You download the advisory
+lists in your web browser, whenever you like, and import them. After that
+every check runs offline, from your own copy.
+
+GETTING THE ADVISORIES
+
+The free OSV database (osv.dev, which collects the GitHub, RustSec, PyPA,
+Go and other advisory databases) offers one zip file per ecosystem:
+
+    https://osv-vulnerabilities.storage.googleapis.com/<ecosystem>/all.zip
+
+    ecosystem      for
+    crates.io      Rust (Cargo.lock)
+    npm            JavaScript (npm, yarn, pnpm)
+    PyPI           Python (poetry, uv, pdm, Pipenv, pip)
+    Go             Go (go.mod)
+    RubyGems       Ruby (Gemfile.lock)
+    Packagist      PHP (composer.lock)
+
+Most are a few MB to a few tens of MB; npm is the big one (about
+225 MB at the end of 2026).
+
+Download the ones for the languages you use, then:
+
+    /deps import ~/Downloads/all.zip
+
+The ecosystem is read from the records themselves, so the file name
+doesn't matter. Importing reads the zip without unpacking it; the big npm
+file takes about half a minute and a few hundred MB of memory while it
+runs. You can keep chatting meanwhile: the status bar shows
+"importing advisories…" and a notice says how many were imported.
+
+    -*- imported 3177 crates.io advisories — /deps checks a project
+        against them
+
+/deps import also takes an unpacked folder of OSV .json files, a single
+.json file (one record or a list), or the JSON pasted after the command.
+Importing again replaces records with the same id and keeps the rest, so
+download a fresh all.zip now and then to learn about new problems.
+
+CHECKING A PROJECT
+
+    /deps ~/projects/myapp
+
+finds the lockfiles in that folder and its subfolders (up to 6 levels;
+.git, target, node_modules, vendor, virtual environments, build folders
+and hidden folders are skipped) and checks every package listed in them:
+
+    -*- dependency check of ~/projects/myapp (offline, against the
+        advisories you imported):
+          Cargo.lock: 137 crates.io packages
+        3 advisories match:
+          ✗ RUSTSEC-2026-0650: serde_json 1.0.154
+              Parsing Value from untrusted input can overflow stack
+              fixed in 1.0.157 · Cargo.lock
+          ...
+
+or "no known advisories match (crates.io checked)". In an agent chat,
+/deps alone checks the workspace.
+
+Lockfiles it reads:
+
+    Cargo.lock                    registry packages (not git or path ones)
+    package-lock.json             v1, v2 and v3, also npm-shrinkwrap.json
+    yarn.lock                     yarn 1 and yarn 2+ (berry)
+    pnpm-lock.yaml                v5, v6 and v9
+    poetry.lock, uv.lock, pdm.lock, Pipfile.lock
+    requirements*.txt             only lines pinned with ==
+    go.mod                        the require blocks
+    Gemfile.lock
+    composer.lock                 packages and packages-dev
+
+Advisories that give a severity show it in brackets, e.g. [CRITICAL].
+
+If a lockfile's ecosystem has no advisories imported yet, the report says
+so and names the file to download, instead of pretending all is well:
+
+    not checked: no npm advisories imported — download
+    https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip in your
+    browser, then /deps import <that file>
+
+If you imported only a few records (fewer than 200) rather than a whole
+all.zip, the report says "only partly checked".
+
+THE OTHER COMMANDS
+
+    /deps db                list what's imported: how many advisories per
+                            ecosystem, when, and from which file
+    /deps clear             remove all imported advisories
+    /deps clear npm         remove one ecosystem's
+    /deps help              the usage line
+
+The advisories are kept in the data folder (section 17):
+
+    ~/.local/share/chat_killer/advisories/<ecosystem>.json
+
+WHAT IT DOESN'T DO
+
+  * It knows only what was in the files you imported, on the day you
+    downloaded them.
+  * It checks the exact versions in lockfiles. A project without a
+    lockfile (or a requirements.txt with ranges instead of ==) can't be
+    checked, because the versions aren't decided yet.
+  * Versions are compared with semantic versioning for Rust, npm and Go,
+    and with a general rule (1.10 > 1.9, rc before the release, ...) for
+    the others, which covers nearly all real version numbers but not
+    every PyPI or Ruby special case.
+  * A match means a version listed as affected is in the lockfile. It
+    doesn't tell whether your program uses the affected part. The
+    advisory's id (search for it in your browser) has the details.
+  * It doesn't fix anything. To update a package, use the project's own
+    tool, e.g. "cargo update -p serde_json" or "npm update lodash".
 
 ================================================================================
                                end of manual

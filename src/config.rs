@@ -78,7 +78,17 @@ pub struct ServerSettings {
     /// The page /search opens in your browser; {} is replaced by the search
     /// terms. chat_killer itself never goes online.
     pub search_url: String,
+    /// What happens when a chat no longer fits in the context window:
+    /// "trim" leaves out the oldest messages, "summarise" has the model
+    /// summarise them first.
+    pub context_mode: String,
+    /// "summarise": summarise once the chat fills this much (percent) of
+    /// the room in the context window.
+    pub summarise_at: u64,
 }
+
+/// The ways of handling a full context window.
+pub const CONTEXT_MODES: [&str; 2] = ["trim", "summarise"];
 
 /// The default search page for /search.
 pub const SEARCH_URL: &str = "https://duckduckgo.com/?q={}";
@@ -104,6 +114,8 @@ impl Default for ServerSettings {
             mouse: true,
             agent_panel: "auto".into(),
             search_url: SEARCH_URL.into(),
+            context_mode: "trim".into(),
+            summarise_at: 80,
         }
     }
 }
@@ -133,6 +145,26 @@ pub struct ModelParams {
     pub thinking: String,
     /// Element type of the context's key/value cache: "f16", "q8_0" or "q4_0".
     pub kv_cache: String,
+    /// This model's measured bytes of text per token, for fitting chats in
+    /// the context window (0 = not measured yet). Kept in
+    /// `Config::token_ratio`, not with the parameters.
+    #[serde(skip)]
+    pub bytes_per_token: f64,
+}
+
+/// Bytes per token assumed before a model has been measured (cautious for
+/// English text and code).
+pub const DEFAULT_BYTES_PER_TOKEN: f64 = 3.0;
+
+impl ModelParams {
+    /// The bytes-per-token ratio to budget with.
+    pub fn token_ratio(&self) -> f64 {
+        if self.bytes_per_token > 0.0 {
+            self.bytes_per_token
+        } else {
+            DEFAULT_BYTES_PER_TOKEN
+        }
+    }
 }
 
 /// The thinking settings, besides "" (the model's default).
@@ -157,6 +189,7 @@ impl Default for ModelParams {
             threads: 0,
             thinking: String::new(),
             kv_cache: "f16".into(),
+            bytes_per_token: 0.0,
         }
     }
 }
@@ -189,6 +222,10 @@ pub struct Config {
     /// Chats not listed follow, oldest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub session_order: Vec<String>,
+    /// Each model's measured bytes of text per token (by model key), so
+    /// chats are fitted to the context window with its real tokenizer.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub token_ratio: BTreeMap<String, f64>,
 }
 
 impl Config {
@@ -207,10 +244,33 @@ impl Config {
     }
 
     pub fn params_for(&self, source: &ModelSource) -> ModelParams {
-        self.models
-            .get(&source.key())
+        let key = source.key();
+        let mut p = self
+            .models
+            .get(&key)
             .map(|m| m.params.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        p.bytes_per_token = self.token_ratio.get(&key).copied().unwrap_or(0.0);
+        p
+    }
+
+    /// Fold a new measurement of a model's bytes per token into the saved
+    /// ratio. It drops at once (more tokens than thought could overflow the
+    /// context) but rises only slowly. Returns whether it changed noticeably.
+    pub fn calibrate(&mut self, source: &ModelSource, measured: f64) -> bool {
+        if !measured.is_finite() || measured <= 0.0 {
+            return false;
+        }
+        // A margin for text that splits into more tokens than what was measured.
+        let target = (measured * 0.85).clamp(0.5, 4.0);
+        let key = source.key();
+        let new = match self.token_ratio.get(&key) {
+            Some(&old) if target < old => target,
+            Some(&old) => old + (target - old) * 0.3,
+            None => target.min(DEFAULT_BYTES_PER_TOKEN),
+        };
+        let old = self.token_ratio.insert(key, new);
+        old.is_none_or(|o| (o - new).abs() > o * 0.02)
     }
 
     /// The model's nickname if it has one, otherwise its file / Ollama name.

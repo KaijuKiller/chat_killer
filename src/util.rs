@@ -128,6 +128,14 @@ pub fn is_command_line(text: &str) -> bool {
         && !std::path::Path::new(first).exists()
 }
 
+/// The first `max` characters of `s`, with " …" when something was cut.
+pub fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{} …", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
 pub fn truncate(s: &str, max: usize) -> String {
     if str_width(s) <= max {
         return s.to_string();

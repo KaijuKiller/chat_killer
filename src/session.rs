@@ -102,6 +102,16 @@ pub struct UndoEntry {
     pub ts: u64,
 }
 
+/// A model-written summary standing in for a chat's older messages, so a
+/// long chat keeps fitting in the context window ("summarise" setting).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Summary {
+    pub text: String,
+    /// It covers `messages[..upto]`; later messages are sent as they are.
+    pub upto: usize,
+    pub ts: u64,
+}
+
 fn default_steps() -> u32 {
     20
 }
@@ -212,6 +222,9 @@ pub struct Session {
     /// File changes the agent made in this chat, oldest first (for /undo).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub undo: Vec<UndoEntry>,
+    /// The summary of the older messages, if the chat has been summarised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<Summary>,
 }
 
 impl Session {
@@ -246,6 +259,7 @@ impl Session {
             rounds: 0,
             agent: None,
             undo: Vec::new(),
+            summary: None,
         }
     }
 
