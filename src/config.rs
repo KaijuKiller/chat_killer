@@ -72,6 +72,9 @@ pub struct ServerSettings {
     pub ollama_autostart: bool,
     pub ollama_bin: String,
     pub mouse: bool,
+    /// Highlighting text with the mouse copies it at once. Off: Ctrl+C or
+    /// the right-click menu copies it.
+    pub copy_on_select: bool,
     /// Where the agent panel goes: "auto", "right", "stacked" (under the
     /// sessions) or "bottom".
     pub agent_panel: String,
@@ -112,6 +115,7 @@ impl Default for ServerSettings {
             ollama_autostart: true,
             ollama_bin: "ollama".into(),
             mouse: true,
+            copy_on_select: true,
             agent_panel: "auto".into(),
             search_url: SEARCH_URL.into(),
             context_mode: "trim".into(),

@@ -105,6 +105,51 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if app.modal.is_some() {
         draw_modal(f, app, area);
     }
+    draw_menu(f, app, area);
+}
+
+/// The right-click menu, at the mouse (moved in if it would stick out).
+fn draw_menu(f: &mut Frame, app: &mut App, area: Rect) {
+    let Some(menu) = &mut app.menu else { return };
+    let w = menu
+        .items
+        .iter()
+        .map(|(_, l)| str_width(l))
+        .max()
+        .unwrap_or(4) as u16
+        + 4;
+    let h = menu.items.len() as u16 + 2;
+    let r = Rect {
+        x: menu.x.min(area.right().saturating_sub(w)),
+        y: menu.y.min(area.bottom().saturating_sub(h)),
+        width: w.min(area.width),
+        height: h.min(area.height),
+    };
+    menu.rect = r;
+    f.render_widget(Clear, r);
+    let block = Block::bordered()
+        .border_type(BorderType::Plain)
+        .border_style(s(th().accent))
+        .style(Style::new().bg(nt().bg).fg(nt().fg));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let lines: Vec<Line> = menu
+        .items
+        .iter()
+        .enumerate()
+        .map(|(i, (_, label))| {
+            let style = if i == menu.sel {
+                Style::new()
+                    .bg(th().accent)
+                    .fg(th().on_accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                s(nt().fg)
+            };
+            Line::styled(format!(" {label:<width$} ", width = w as usize - 4), style)
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 // ---------------------------------------------------------------- top bar
@@ -1938,9 +1983,13 @@ fn draw_help(f: &mut Frame, scroll: u16, area: Rect) {
             &[
                 (
                     "drag with the mouse",
-                    "highlight chat text; it is copied on release",
+                    "highlight chat text; copied on release (F2: Copy on select)",
                 ),
                 ("double-click", "copy a whole message"),
+                (
+                    "right-click",
+                    "menu: copy the highlight, the message, or the chat",
+                ),
                 (
                     "Ctrl+C",
                     "copy the highlight (quits when nothing is highlighted)",

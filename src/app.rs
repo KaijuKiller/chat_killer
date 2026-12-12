@@ -243,6 +243,29 @@ pub struct Pull {
     pub total: u64,
 }
 
+/// The right-click menu in the chat.
+pub struct ContextMenu {
+    /// Where it was opened (its top-left corner, if it fits there).
+    pub x: u16,
+    pub y: u16,
+    pub items: Vec<(MenuAction, &'static str)>,
+    pub sel: usize,
+    /// Where it was drawn on the last frame (for clicks).
+    pub rect: Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    /// The highlighted text.
+    Copy,
+    /// One whole message (by index into the session's messages).
+    CopyMessage(usize),
+    /// Highlight one whole message.
+    SelectMessage(usize),
+    /// The whole chat, as /copy all.
+    CopyChat,
+}
+
 /// Screen regions recorded during rendering, used for mouse hit-testing.
 #[derive(Default)]
 pub struct HitAreas {
@@ -305,6 +328,7 @@ pub struct App {
     pub deps_job: Option<DepsJob>,
     /// A reply waiting to be carried on once there is room for it.
     pub resume: Option<ResumeReply>,
+    pub menu: Option<ContextMenu>,
     #[cfg_attr(not(feature = "agent"), allow(dead_code))]
     agent_ticket: u64,
     /// The file change shown in the approval window.
@@ -399,6 +423,7 @@ impl App {
             agent_rx,
             deps_job: None,
             resume: None,
+            menu: None,
             agent_ticket: 0,
             #[cfg(feature = "agent")]
             pending_change: None,
@@ -731,7 +756,13 @@ impl App {
             return;
         }
         let pos = Position::new(m.column, m.row);
+        if self.menu.is_some() {
+            return self.menu_mouse(&m, pos);
+        }
         match m.kind {
+            MouseEventKind::Down(MouseButton::Right) if self.hit.chat.contains(pos) => {
+                self.open_menu(m.column, m.row);
+            }
             MouseEventKind::ScrollUp => self.scroll_by(3),
             MouseEventKind::ScrollDown => self.scroll_by(-3),
             MouseEventKind::Down(MouseButton::Left) if self.hit.chat.contains(pos) => {
@@ -743,7 +774,7 @@ impl App {
                 if let Some(p) = self.chat_pos(m.column, m.row) {
                     if double {
                         self.last_click = None;
-                        self.select_message(p.line);
+                        self.select_message(p.line, self.cfg.server.copy_on_select);
                     } else {
                         self.last_click = Some((Instant::now(), m.column, m.row));
                         self.selection = Some(Selection::at(p));
@@ -775,7 +806,7 @@ impl App {
                     sel.dragging = false;
                     if sel.is_empty() {
                         self.selection = None;
-                    } else {
+                    } else if self.cfg.server.copy_on_select {
                         self.copy_selection();
                     }
                 }
@@ -814,8 +845,8 @@ impl App {
         })
     }
 
-    /// Double-click: select and copy one whole message.
-    fn select_message(&mut self, line: usize) {
+    /// Double-click: highlight one whole message, and copy it if `copy`.
+    fn select_message(&mut self, line: usize, copy: bool) {
         let Some(msg) = self.chat_meta.get(line).map(|m| m.msg) else {
             return;
         };
@@ -838,8 +869,107 @@ impl App {
             },
             dragging: false,
         });
-        if let Some(text) = self.cur().messages.get(msg).map(|m| m.content.clone()) {
+        if copy && let Some(text) = self.cur().messages.get(msg).map(|m| m.content.clone()) {
             self.copy_text(&text);
+        }
+    }
+
+    /// Right-click in the chat: open the menu, with what can be copied there.
+    fn open_menu(&mut self, col: u16, row: u16) {
+        let msg = self
+            .chat_pos(col, row)
+            .and_then(|p| self.chat_meta.get(p.line))
+            .map(|m| m.msg)
+            .filter(|&i| {
+                self.cur()
+                    .messages
+                    .get(i)
+                    .is_some_and(|m| !m.content.is_empty())
+            });
+        let mut items = Vec::new();
+        if self.selection.is_some_and(|s| !s.is_empty()) {
+            items.push((MenuAction::Copy, "Copy"));
+        }
+        if let Some(i) = msg {
+            items.push((MenuAction::CopyMessage(i), "Copy message"));
+            items.push((MenuAction::SelectMessage(i), "Highlight message"));
+        }
+        if !self.cur().messages.is_empty() {
+            items.push((MenuAction::CopyChat, "Copy whole chat"));
+        }
+        if items.is_empty() {
+            return;
+        }
+        self.menu = Some(ContextMenu {
+            x: col,
+            y: row,
+            items,
+            sel: 0,
+            rect: Rect::default(),
+        });
+    }
+
+    /// Mouse events while the right-click menu is open: pick an item, or
+    /// close it by clicking (or scrolling) anywhere else.
+    fn menu_mouse(&mut self, m: &MouseEvent, pos: Position) {
+        let Some(menu) = &mut self.menu else { return };
+        let inner = menu.rect.inner(ratatui::layout::Margin::new(1, 1));
+        let row = inner
+            .contains(pos)
+            .then(|| (m.row - inner.y) as usize)
+            .filter(|&r| r < menu.items.len());
+        match m.kind {
+            MouseEventKind::Moved | MouseEventKind::Drag(_) => {
+                if let Some(r) = row {
+                    menu.sel = r;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Right) => {
+                if let Some(r) = row {
+                    let action = menu.items[r].0;
+                    self.menu = None;
+                    self.menu_action(action);
+                } else if matches!(m.kind, MouseEventKind::Down(_)) {
+                    self.menu = None;
+                }
+            }
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.menu = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Keys while the right-click menu is open.
+    fn menu_key(&mut self, key: &KeyEvent) {
+        let Some(menu) = &mut self.menu else { return };
+        let n = menu.items.len();
+        match key.code {
+            KeyCode::Up => menu.sel = (menu.sel + n - 1) % n,
+            KeyCode::Down | KeyCode::Tab => menu.sel = (menu.sel + 1) % n,
+            KeyCode::Enter => {
+                let action = menu.items[menu.sel].0;
+                self.menu = None;
+                self.menu_action(action);
+            }
+            _ => self.menu = None,
+        }
+    }
+
+    fn menu_action(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::Copy => self.copy_selection(),
+            MenuAction::CopyMessage(i) => {
+                if let Some(text) = self.cur().messages.get(i).map(|m| m.content.clone()) {
+                    self.copy_text(&text);
+                }
+            }
+            MenuAction::SelectMessage(i) => {
+                if let Some(line) = self.chat_meta.iter().position(|m| m.msg == i) {
+                    self.select_message(line, false);
+                }
+            }
+            MenuAction::CopyChat => self.run_command("copy all"),
         }
     }
 
@@ -879,6 +1009,9 @@ impl App {
     }
 
     fn on_key(&mut self, key: KeyEvent) {
+        if self.menu.is_some() {
+            return self.menu_key(&key);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -6174,6 +6307,153 @@ mod tests {
             app.shutdown();
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn right_click_menu() {
+        let root = std::env::temp_dir().join(format!("ck-app-menu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config: root.join("config.json"),
+            sessions: root.join("sessions"),
+            logs: root.join("logs"),
+            engine_log: root.join("engine.log"),
+            ollama_log: root.join("ollama.log"),
+            root: root.clone(),
+        };
+        std::fs::create_dir_all(&paths.sessions).unwrap();
+        let mut app = App::new(paths);
+        let si = app.current;
+        app.sessions[si].push(Message::new(Role::User, "hello there", Some("john".into())));
+        app.sessions[si].push(Message::new(
+            Role::Assistant,
+            "General Kenobi",
+            Some("bot".into()),
+        ));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        let mut draw = |app: &mut App| {
+            term.draw(|f| crate::ui::draw(f, app)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..30u16)
+                .map(|y| {
+                    (0..100u16)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<String>>()
+        };
+        let screen = draw(&mut app);
+        let (row, col) = screen
+            .iter()
+            .enumerate()
+            .find_map(|(y, l)| {
+                l.find("General")
+                    .map(|b| (y as u16, l[..b].chars().count() as u16))
+            })
+            .expect("reply on screen");
+        let mouse = |app: &mut App, kind, column, row| {
+            app.on_mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let flash = |app: &App| app.flash.as_ref().map(|f| f.0.clone()).unwrap_or_default();
+        let labels = |app: &App| -> Vec<&'static str> {
+            app.menu
+                .as_ref()
+                .map(|m| m.items.iter().map(|i| i.1).collect())
+                .unwrap_or_default()
+        };
+
+        // Right-click on the reply: copy it, highlight it, or copy the chat.
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Right),
+            col + 2,
+            row,
+        );
+        assert_eq!(
+            labels(&app),
+            ["Copy message", "Highlight message", "Copy whole chat"]
+        );
+        let screen = draw(&mut app);
+        assert!(
+            screen.iter().any(|l| l.contains("Highlight message")),
+            "menu is drawn"
+        );
+        let r = app.menu.as_ref().unwrap().rect;
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            r.x + 2,
+            r.y + 1,
+        );
+        assert!(app.menu.is_none());
+        assert!(
+            flash(&app).starts_with("copied 14 characters"),
+            "{}",
+            flash(&app)
+        );
+
+        // Copy on select off: dragging only highlights.
+        app.cfg.server.copy_on_select = false;
+        app.flash = None;
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), col, row);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            col + 7,
+            row,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            col + 7,
+            row,
+        );
+        assert!(app.selection.is_some_and(|s| !s.is_empty()));
+        assert_eq!(flash(&app), "");
+        // ... and the menu copies it: first item, picked with Enter.
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Right), col, row);
+        assert_eq!(labels(&app)[0], "Copy");
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert!(
+            flash(&app).starts_with("copied 7 characters"),
+            "{}",
+            flash(&app)
+        );
+        assert!(app.selection.is_some(), "stays highlighted");
+        // Double-click highlights the message without copying it.
+        app.flash = None;
+        draw(&mut app);
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            col + 1,
+            row,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            col + 1,
+            row,
+        );
+        assert!(app.selection.is_some());
+        assert_eq!(flash(&app), "");
+        // Esc, or a click elsewhere, closes the menu and does nothing else.
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Right), col, row);
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.menu.is_none() && !app.should_quit);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Right), col, row);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, 0);
+        assert!(app.menu.is_none());
+        // Ctrl+C copies the highlight (and doesn't quit).
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!app.should_quit);
+        assert!(flash(&app).starts_with("copied"), "{}", flash(&app));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
