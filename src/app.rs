@@ -101,6 +101,18 @@ pub struct Generation {
     pub agent_step: u32,
     /// Set while the model summarises older messages instead of replying.
     pub compact: Option<Compaction>,
+    /// What was sent: bytes of text and number of messages (for measuring
+    /// the model's tokenizer).
+    pub sent: (usize, usize),
+    /// The tokenizer measurement changed during this request.
+    pub recalibrated: bool,
+    /// This request already is a second try after a prompt that didn't fit.
+    pub retried: bool,
+}
+
+/// Bytes of text and number of messages in a request.
+fn request_size(msgs: &[ChatMsg]) -> (usize, usize) {
+    (msgs.iter().map(|m| m.content.len()).sum(), msgs.len())
 }
 
 /// A summary being written ("summarise" setting, or /compact).
@@ -554,6 +566,26 @@ impl App {
                     .and_then(|s| s.messages.get_mut(mi))
                 {
                     m.content.push_str(&util::sanitize(&text));
+                }
+            }
+            BackendEvent::PromptTokens { gen_id, tokens } => {
+                let Some(g) = self.generation.as_mut().filter(|g| g.id == gen_id) else {
+                    return;
+                };
+                let (bytes, msgs) = g.sent;
+                let text_tokens = (tokens as usize).saturating_sub(8 * msgs);
+                // Short prompts are mostly template, too little to measure.
+                if bytes >= 1500 && text_tokens > 0 {
+                    let speaker = g.speaker.clone();
+                    if self
+                        .cfg
+                        .calibrate(&speaker, bytes as f64 / text_tokens as f64)
+                    {
+                        if let Some(g) = &mut self.generation {
+                            g.recalibrated = true;
+                        }
+                        self.save_config();
+                    }
                 }
             }
             BackendEvent::Usage { gen_id, used, size } => {
@@ -1643,10 +1675,9 @@ impl App {
         force: bool,
     ) -> Option<CompactPlan> {
         let (ctx, _) = self.turn_context(idx, speaker);
-        let system_cost = ctx
-            .first()
-            .filter(|m| m.role == "system")
-            .map_or(0, |m| est_tokens(&m.content));
+        let system_cost = ctx.first().filter(|m| m.role == "system").map_or(0, |m| {
+            est_tokens(&m.content, self.cfg.params_for(speaker).token_ratio())
+        });
         plan_compaction(
             &self.sessions[idx],
             &self.cfg.params_for(speaker),
@@ -1687,6 +1718,7 @@ impl App {
                 params.max_tokens = min;
             }
         }
+        let sent = request_size(&ctx);
         match self
             .backend
             .chat(&speaker, ctx, &params, &self.cfg.server, opts)
@@ -1707,6 +1739,9 @@ impl App {
                     remaining,
                     agent_step: 0,
                     compact: None,
+                    sent,
+                    recalibrated: false,
+                    retried: false,
                 });
             }
             Err(e) => self.error(e),
@@ -1730,18 +1765,22 @@ impl App {
             .iter()
             .filter(|m| is_chat_role(m.role))
             .count();
+        let ratio = self.cfg.params_for(speaker).token_ratio();
         let before = s.messages[plan.from..plan.to]
             .iter()
             .filter(|m| is_chat_role(m.role))
-            .map(|m| est_tokens(&m.content))
+            .map(|m| est_tokens(&m.content, ratio))
             .sum::<usize>()
-            + s.summary.as_ref().map_or(0, |sm| est_tokens(&sm.text));
+            + s.summary
+                .as_ref()
+                .map_or(0, |sm| est_tokens(&sm.text, ratio));
         let mut params = self.cfg.params_for(speaker);
         let (ctx, _) = context_budget(&params);
         params.max_tokens = summary_reserve(ctx) as i64;
         params.temperature = params.temperature.min(0.3);
         // A summary needs no long thinking first.
         params.thinking = "off".into();
+        let sent = request_size(&msgs);
         let id = self
             .backend
             .chat(speaker, msgs, &params, &self.cfg.server, GenOpts::default())
@@ -1769,6 +1808,9 @@ impl App {
                 then_reply,
                 before,
             }),
+            sent,
+            recalibrated: false,
+            retried: false,
         });
         self.save_session_idx(idx);
         Ok(())
@@ -1830,7 +1872,7 @@ impl App {
                 MAX_SUMMARY_ROUNDS
             }
             None => {
-                let after = est_tokens(&text);
+                let after = est_tokens(&text, self.cfg.params_for(&g.speaker).token_ratio());
                 let n = s.messages[c.plan.from..c.plan.to.min(s.messages.len())]
                     .iter()
                     .filter(|m| is_chat_role(m.role))
@@ -1971,6 +2013,34 @@ impl App {
         self.backend.gen_finished(g.id);
         if let Some(c) = g.compact.take() {
             return self.finish_compaction(g, c, error, stopped);
+        }
+        // The prompt didn't fit because the model's tokenizer makes more
+        // tokens than estimated: now that it's measured, fit the chat again.
+        if !stopped
+            && !g.retried
+            && g.recalibrated
+            && error.as_deref().is_some_and(|e| e.contains("does not fit"))
+            && let Some(si) = self.sessions.iter().position(|s| s.id == g.session_id)
+            && self.sessions[si]
+                .messages
+                .get(g.msg_index)
+                .is_some_and(|m| m.role == Role::Assistant && m.content.trim().is_empty())
+        {
+            self.sessions[si].messages.remove(g.msg_index);
+            self.sessions[si].push(Message::new(
+                Role::Notice,
+                format!(
+                    "{} splits text into more tokens than expected — fitting the chat again",
+                    self.cfg.display_name(&g.speaker)
+                ),
+                None,
+            ));
+            self.start_turn_after(si, g.speaker, g.remaining, 0);
+            if let Some(next) = &mut self.generation {
+                next.agent_step = g.agent_step;
+                next.retried = true;
+            }
+            return;
         }
         let Some(si) = self.sessions.iter().position(|s| s.id == g.session_id) else {
             return;
@@ -3679,9 +3749,10 @@ fn context_budget(p: &ModelParams) -> (usize, usize) {
     (ctx, reserve)
 }
 
-/// Conservative token estimate: ~3 bytes per token plus per-message overhead.
-fn est_tokens(t: &str) -> usize {
-    t.len() / 3 + 8
+/// Token estimate for a message: its bytes divided by the model's bytes per
+/// token (measured, or a cautious 3), plus per-message overhead.
+fn est_tokens(t: &str, ratio: f64) -> usize {
+    (t.len() as f64 / ratio).ceil() as usize + 8
 }
 
 /// Messages that are sent to the model (notices and errors aren't).
@@ -3742,11 +3813,12 @@ fn assemble_context(
     map: impl Fn(&Message) -> Option<(&'static str, String)>,
 ) -> Vec<ChatMsg> {
     let (ctx, reserve) = context_budget(p);
+    let ratio = p.token_ratio();
     let (start, summary) = summary_part(s, use_summary);
     let mut budget = ctx
         .saturating_sub(reserve)
-        .saturating_sub(est_tokens(&system))
-        .saturating_sub(summary.as_deref().map_or(0, est_tokens));
+        .saturating_sub(est_tokens(&system, ratio))
+        .saturating_sub(summary.as_deref().map_or(0, |t| est_tokens(t, ratio)));
 
     let mut picked: Vec<ChatMsg> = Vec::new();
     for m in s.messages[start..].iter().rev() {
@@ -3756,7 +3828,7 @@ fn assemble_context(
         let Some((role, content)) = map(m) else {
             continue;
         };
-        let cost = est_tokens(&content);
+        let cost = est_tokens(&content, ratio);
         if cost > budget && !picked.is_empty() {
             break;
         }
@@ -3825,13 +3897,15 @@ pub fn plan_compaction(
     force: bool,
 ) -> Option<CompactPlan> {
     let (ctx, reserve) = context_budget(p);
+    let ratio = p.token_ratio();
     let room = ctx.saturating_sub(reserve).saturating_sub(system_cost);
     let (from, summary) = summary_part(s, true);
     let msgs: Vec<(usize, usize)> = (from..s.messages.len())
         .filter(|&i| is_chat_role(s.messages[i].role) && !s.messages[i].content.trim().is_empty())
-        .map(|i| (i, est_tokens(&s.messages[i].content)))
+        .map(|i| (i, est_tokens(&s.messages[i].content, ratio)))
         .collect();
-    let used = summary.as_deref().map_or(0, est_tokens) + msgs.iter().map(|m| m.1).sum::<usize>();
+    let used = summary.as_deref().map_or(0, |t| est_tokens(t, ratio))
+        + msgs.iter().map(|m| m.1).sum::<usize>();
     if !force && used * 100 <= room * at_pct as usize {
         return None;
     }
@@ -3853,7 +3927,7 @@ pub fn plan_compaction(
         first_kept = k;
     }
     // What is summarised must itself fit, with room for the summary.
-    let input_room = ctx.saturating_sub(summary_reserve(ctx) + 300) * 3;
+    let input_room = (ctx.saturating_sub(summary_reserve(ctx) + 300) as f64 * ratio) as usize;
     let mut size = summary.as_deref().map_or(0, str::len);
     let mut take = 0;
     for &(i, _) in &msgs[..first_kept] {
@@ -5357,7 +5431,7 @@ mod tests {
         );
         let kept: usize = s.messages[plan.to..]
             .iter()
-            .map(|m| est_tokens(&m.content))
+            .map(|m| est_tokens(&m.content, 3.0))
             .sum();
         assert!(kept <= 6144 * KEEP_RECENT_PCT / 100 + 120, "kept {kept}");
         let s = long_chat(20);
@@ -5393,7 +5467,7 @@ mod tests {
         let s = long_chat(200);
         let plan = plan_compaction(&s, &p, 0, 80, false).unwrap();
         let req = summary_request(&s, plan, "john");
-        let size: usize = req.iter().map(|m| est_tokens(&m.content)).sum();
+        let size: usize = req.iter().map(|m| est_tokens(&m.content, 3.0)).sum();
         assert!(
             size + summary_reserve(4096) <= 4096,
             "request of ~{size} tokens"
@@ -5518,6 +5592,9 @@ mod tests {
                 then_reply: false,
                 before: 3300,
             }),
+            sent: (0, 0),
+            recalibrated: false,
+            retried: false,
         });
         let n = app.sessions[si].messages.len();
         app.handle_backend(BackendEvent::Token {
@@ -5657,6 +5734,123 @@ mod tests {
             sm.upto,
             util::truncate_chars(&sm.text, 300)
         );
+        app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tokenizer_calibration() {
+        let mut cfg = crate::config::Config::default();
+        let m = ModelSource::Gguf("/m/a.gguf".into());
+        assert_eq!(
+            cfg.params_for(&m).token_ratio(),
+            3.0,
+            "cautious before measuring"
+        );
+        // A tokenizer that makes a token of every byte: drops right away,
+        // with a margin.
+        assert!(cfg.calibrate(&m, 1.0));
+        assert!((cfg.params_for(&m).token_ratio() - 0.85).abs() < 1e-9);
+        // Better measurements raise it only slowly...
+        assert!(cfg.calibrate(&m, 4.4));
+        let r = cfg.params_for(&m).token_ratio();
+        assert!(r > 0.85 && r < 2.0, "{r}");
+        // ...never above 4 bytes per token...
+        for _ in 0..50 {
+            cfg.calibrate(&m, 10.0);
+        }
+        assert!(cfg.params_for(&m).token_ratio() <= 4.0);
+        // ...and a first good measurement doesn't go beyond the default.
+        let n = ModelSource::Gguf("/m/b.gguf".into());
+        cfg.calibrate(&n, 4.5);
+        assert_eq!(cfg.params_for(&n).token_ratio(), 3.0);
+        assert!(cfg.calibrate(&n, 4.5), "a second one raises it a little");
+        let r = cfg.params_for(&n).token_ratio();
+        assert!(r > 3.0 && r < 3.3, "{r}");
+        assert!(!cfg.calibrate(&n, r / 0.85), "no change for the same value");
+        assert!(!cfg.calibrate(&n, f64::NAN));
+        // Saved with the config, apart from the model's parameters.
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: crate::config::Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.token_ratio, cfg.token_ratio);
+        // A measured ratio fits more (or less) into the same context.
+        let s = long_chat(30);
+        let mut p = small_ctx();
+        let n3 = build_context(&s, &p, false).len();
+        p.bytes_per_token = 1.0;
+        let n1 = build_context(&s, &p, false).len();
+        assert!(n1 < n3, "{n1} < {n3}");
+    }
+
+    /// Trimming with a real model whose tokenizer may not match the default
+    /// estimate. CHAT_KILLER_TEST_MODEL=/path/to/model.gguf
+    #[test]
+    #[ignore]
+    fn trims_with_a_real_model() {
+        let Ok(model) = std::env::var("CHAT_KILLER_TEST_MODEL") else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!("ck-app-trim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config: root.join("config.json"),
+            sessions: root.join("sessions"),
+            logs: root.join("logs"),
+            engine_log: root.join("engine.log"),
+            ollama_log: root.join("ollama.log"),
+            root: root.clone(),
+        };
+        std::fs::create_dir_all(&paths.sessions).unwrap();
+        let mut app = App::new(paths);
+        let src = ModelSource::Gguf(model.into());
+        app.cfg.models.insert(
+            src.key(),
+            crate::config::SavedModel {
+                source: src.clone(),
+                params: ModelParams {
+                    ctx_size: 2048,
+                    max_tokens: 32,
+                    ..Default::default()
+                },
+                last_used: 0,
+            },
+        );
+        app.do_load(src.clone());
+        let pump = |app: &mut App, until: &dyn Fn(&App) -> bool| {
+            let t = Instant::now();
+            while !until(app) && t.elapsed() < Duration::from_secs(600) {
+                app.drain_backend();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(until(app), "timed out");
+        };
+        pump(&mut app, &|a| a.backend.is_ready_src(&src));
+        let si = app.current;
+        for round in 0..2 {
+            for i in 0..30 {
+                app.sessions[si].push(Message::new(Role::User, format!("Message {round}-{i}: tell me about the old harbour, its ships, and the people who worked there."), Some("john".into())));
+                app.sessions[si].push(Message::new(Role::Assistant, format!("Reply {round}-{i}: the harbour was busy; ships brought wool and wine, and dockers worked from dawn."), Some("m".into())));
+            }
+            app.send_message("go on".into());
+            pump(&mut app, &|a| a.generation.is_none());
+            let s = &app.sessions[si];
+            let log: Vec<String> = s
+                .messages
+                .iter()
+                .rev()
+                .take(4)
+                .map(|m| format!("{:?}: {}", m.role, util::truncate_chars(&m.content, 100)))
+                .collect();
+            assert_eq!(
+                s.messages.last().unwrap().role,
+                Role::Assistant,
+                "round {round}: {log:#?}"
+            );
+            eprintln!(
+                "round {round}: ratio {:?}; {log:#?}",
+                app.cfg.token_ratio.get(&src.key())
+            );
+        }
         app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -521,6 +521,7 @@ pub fn params_from(f: &Form) -> ModelParams {
         threads: f.int("threads"),
         thinking: f.get("thinking").to_string(),
         kv_cache: f.get("kv_cache").to_string(),
+        bytes_per_token: 0.0,
     }
 }
 

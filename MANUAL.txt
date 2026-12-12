@@ -813,8 +813,10 @@ TRIMMING
 chat_killer works backwards from your latest message and includes older
 messages until a budget is used up:
 
-  * It estimates about 3 bytes of text per token, plus 8 tokens per
-    message (a deliberately cautious estimate).
+  * It estimates the tokens each message takes: its bytes divided by
+    the model's bytes per token, plus 8 per message. Until a model is
+    measured it assumes 3 bytes per token, which is cautious for
+    English text and code (see MEASURING THE TOKENIZER below).
   * It leaves room for the reply: the Max tokens value (up to half the
     context), or a quarter of the context if Max tokens is unlimited.
   * The system prompt and nickname count against the budget too.
@@ -824,6 +826,26 @@ messages until a budget is used up:
 
 Older messages that don't fit are left out of the request, but they stay
 in your log on screen and on disk.
+
+MEASURING THE TOKENIZER
+
+Models split text into tokens differently: some fit 4 bytes or more into
+a token, others (and other languages) far fewer. With the built-in
+engine, chat_killer measures each model after every request: the real
+number of tokens the prompt came to, against its size in bytes. The
+estimate then uses that model's own ratio, with a 15% margin.
+
+  * It adapts at once when a model makes more tokens than expected, and
+    only slowly when it makes fewer, so a chat doesn't suddenly
+    overflow.
+  * If a reply is refused because the chat didn't fit, the chat is
+    fitted again once with the new measurement:
+      -*- Qwen splits text into more tokens than expected — fitting the
+          chat again
+  * The measurements are kept per model in config.json ("token_ratio")
+    and survive restarts. Deleting the entry starts over.
+  * Ollama models aren't measured (Ollama doesn't report a usable
+    count); they keep the 3 bytes-per-token estimate.
 
 SUMMARISING
 
@@ -1992,11 +2014,10 @@ Everything is broken and I want a fresh start
     built-in formats, then to ChatML.
   * Timestamps use local time on Linux and macOS, but UTC on Windows.
   * The token count and speed in the status bar are approximate.
-  * The context estimate (about 3 bytes per token) is cautious for
-    English text and code, not exact. It may leave out a little more
-    history than needed. Text that a model's tokenizer splits into
-    many more tokens can still overflow the context; the error then
-    says so. Raise Context size (F3) or start a new chat.
+  * The context estimate is cautious, not exact: it may leave out a
+    little more history than needed. A single message bigger than the
+    whole context window can't be fitted; the error then says so.
+    Raise Context size (F3) or start a new chat.
   * The input history is not saved between runs.
   * "Thinking" output is not shown, only the answer: both when a model
     sends it separately from the answer, and when its template marks a

@@ -80,7 +80,8 @@ report anything that looks wrong.
   keeps the processed conversation cached, so follow-up messages start quickly.
 - **Long chats keep fitting:** choose in Settings whether the oldest messages are trimmed, or
   summarised by the model once the chat fills 80% of the context window (adjustable). The
-  summary is sent in their place; `/summary` shows it and `/compact` summarises now.
+  summary is sent in their place; `/summary` shows it and `/compact` summarises now. Each
+  model's tokenizer is measured as you chat, so the fitting uses its real token counts.
 
 ## Agent build: chat_killer-agent
 

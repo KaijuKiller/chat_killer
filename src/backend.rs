@@ -94,6 +94,12 @@ pub enum BackendEvent {
         gen_id: u64,
         error: Option<String>,
     },
+    /// The request's prompt came to this many tokens (built-in engine;
+    /// sent before generating, also when the prompt doesn't fit).
+    PromptTokens {
+        gen_id: u64,
+        tokens: u64,
+    },
     /// How much of the context window the conversation fills: `used`
     /// tokens of `size` (0 = size unknown).
     Usage {

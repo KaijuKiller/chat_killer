@@ -1025,6 +1025,10 @@ fn generate(
             .ends_with(prompt.think_start.as_str());
     let mut turn_end = TurnEnd::new(prompt.turn_end);
     let tokens = vocab.tokenize(prompt.text.as_bytes(), true, true);
+    let _ = ev.send(BackendEvent::PromptTokens {
+        gen_id,
+        tokens: tokens.len() as u64,
+    });
     if tokens.is_empty() {
         return Err("the prompt is empty".into());
     }
