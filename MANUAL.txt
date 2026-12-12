@@ -5,7 +5,7 @@
                      An IRC-style terminal chat client for
                         local large language models
 
-                              User Manual  -  v0.6.7
+                              User Manual  -  v0.6.8
 
 ================================================================================
 
@@ -40,6 +40,7 @@ CONTENTS
   20.  Known Limitations
   21.  Quick Reference Card
   22.  Agent Chats (chat_killer-agent)
+  23.  Checking a Project's Dependencies (/deps)
 
 
 ================================================================================
@@ -166,8 +167,8 @@ WHICH DOWNLOAD?
   Each comes in two forms with exactly the same contents. Use whichever
   you like:
 
-    chat_killer-0.6.7-x86_64                  the single-file version
-    chat_killer-0.6.7-1-x86_64.pkg.tar.zst    the Arch Linux package
+    chat_killer-0.6.8-x86_64                  the single-file version
+    chat_killer-0.6.8-1-x86_64.pkg.tar.zst    the Arch Linux package
 
 WHAT'S INSIDE
 
@@ -187,13 +188,13 @@ WHAT'S INSIDE
 
 OPTION A: THE SINGLE FILE
 
-    chmod +x chat_killer-0.6.7-x86_64
-    ./chat_killer-0.6.7-x86_64
+    chmod +x chat_killer-0.6.8-x86_64
+    ./chat_killer-0.6.8-x86_64
 
   That's all. To run it as "chat_killer" from anywhere, copy it into a
   folder on your PATH:
 
-    install -m755 chat_killer-0.6.7-x86_64 ~/.local/bin/chat_killer
+    install -m755 chat_killer-0.6.8-x86_64 ~/.local/bin/chat_killer
 
   How it works: the file is a small launcher with the real program and
   its libraries packed inside. On the first run of each version it
@@ -212,7 +213,7 @@ OPTION A: THE SINGLE FILE
 
   To start it from your applications menu, run once:
 
-    ./chat_killer-0.6.7-x86_64 --install-desktop
+    ./chat_killer-0.6.8-x86_64 --install-desktop
 
   This adds a menu entry and icon for you only, in
   ~/.local/share/applications and ~/.local/share/icons, pointing at the
@@ -222,7 +223,7 @@ OPTION A: THE SINGLE FILE
 
 OPTION B: THE ARCH LINUX PACKAGE
 
-    sudo pacman -U chat_killer-0.6.7-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-0.6.8-1-x86_64.pkg.tar.zst
 
   This installs (and pacman tracks):
 
@@ -1484,6 +1485,16 @@ SESSIONS
   /copy | yank [all | N]     Copy the last reply, the Nth most recent
                              reply, or the whole session (all).
 
+DEPENDENCIES (section 23)
+
+  /deps [folder]             Check a project's lockfiles against the
+                             advisories you imported (agent chats: the
+                             workspace by default).
+  /deps import <file>        Import advisories: an OSV all.zip, a
+                             folder or .json file, or pasted JSON.
+  /deps db                   List the imported advisories.
+  /deps clear [ecosystem]    Remove them (all, or one ecosystem).
+
 OTHER
 
   /settings | set | config   Open the settings menu.
@@ -1687,6 +1698,10 @@ CONTENTS
       Output of the private Ollama server, if chat_killer started one
       (section 6.2). Started fresh each time that server starts.
 
+  advisories/<ecosystem>.json
+      Security advisories you imported with /deps import (section 23),
+      one file per ecosystem. Safe to delete; /deps clear does the same.
+
 PROGRAM FILES (separate from your data)
 
   Single-file version: unpacked into ~/.cache/chat_killer/ (or
@@ -1828,7 +1843,7 @@ STOPPING A REPLY
     The model is newer than the llama.cpp built into your chat_killer:
     either its architecture or the way its tokenizer splits text. The
     version "chat_killer --version" shows which llama.cpp it has, e.g.
-    "chat_killer 0.6.7 (llama.cpp 8b8de44)". Brand-new model families
+    "chat_killer 0.6.8 (llama.cpp 8b8de44)". Brand-new model families
     need a chat_killer built with a newer llama.cpp; until then, run the
     model through Ollama if Ollama already supports it. (0.4.1 added
     Inkling 2; 0.6.4 added Qwen 4.)
@@ -2019,6 +2034,9 @@ Everything is broken and I want a fresh start
     whole context window can't be fitted; the error then says so.
     Raise Context size (F3) or start a new chat.
   * The input history is not saved between runs.
+  * /deps only knows the advisories you imported, as of the day you
+    downloaded them, and only checks versions pinned in a lockfile
+    (section 23). It is a first check, not a full audit.
   * "Thinking" output is not shown, only the answer: both when a model
     sends it separately from the answer, and when its template marks a
     thinking section (Inkling 2). Models that write their thinking as
@@ -2056,6 +2074,7 @@ Everything is broken and I want a fresh start
   AGENT CHAT             /agent <folder>  (chat_killer-agent only, section 22)
   AGENT PANEL            Ctrl+T hides / shows, F2 -> Agent panel places it
   AGENT SOURCES          /search, /skip, /sources, /source <files>
+  CHECK DEPENDENCIES     /deps <folder>, /deps import <all.zip>  (section 23)
 
 
 ================================================================================
@@ -2310,13 +2329,13 @@ INSTALLING
 
   It comes as its own files, next to the normal ones:
 
-    chat_killer-agent-0.6.7-x86_64                  single file
-    chat_killer-agent-0.6.7-1-x86_64.pkg.tar.zst    Arch package
+    chat_killer-agent-0.6.8-x86_64                  single file
+    chat_killer-agent-0.6.8-1-x86_64.pkg.tar.zst    Arch package
 
   (and the same for aarch64). Install exactly like chat_killer
   (section 3), e.g.
 
-    sudo pacman -U chat_killer-agent-0.6.7-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-agent-0.6.8-1-x86_64.pkg.tar.zst
 
   and start it with:  chat_killer-agent
 
@@ -2517,6 +2536,128 @@ TROUBLESHOOTING AGENT CHATS
   CHAT_KILLER_AGENT_FORCE_TOOLS=1 set, every step is forced to be a tool
   call. It's useful for trying the loop and approvals with a model that
   doesn't call tools itself. Don't use it for real work.
+
+
+================================================================================
+ 23. CHECKING A PROJECT'S DEPENDENCIES (/deps)
+================================================================================
+
+/deps checks the packages a project uses against a list of known security
+problems ("advisories"), WITHOUT going online. It works in both programs
+and in any chat; nothing is sent to the model.
+
+chat_killer never downloads anything itself. You download the advisory
+lists in your web browser, whenever you like, and import them. After that
+every check runs offline, from your own copy.
+
+GETTING THE ADVISORIES
+
+The free OSV database (osv.dev, which collects the GitHub, RustSec, PyPA,
+Go and other advisory databases) offers one zip file per ecosystem:
+
+    https://osv-vulnerabilities.storage.googleapis.com/<ecosystem>/all.zip
+
+    ecosystem      for
+    crates.io      Rust (Cargo.lock)
+    npm            JavaScript (npm, yarn, pnpm)
+    PyPI           Python (poetry, uv, pdm, Pipenv, pip)
+    Go             Go (go.mod)
+    RubyGems       Ruby (Gemfile.lock)
+    Packagist      PHP (composer.lock)
+
+Most are a few MB to a few tens of MB; npm is the big one (about
+225 MB at the end of 2026).
+
+Download the ones for the languages you use, then:
+
+    /deps import ~/Downloads/all.zip
+
+The ecosystem is read from the records themselves, so the file name
+doesn't matter. Importing reads the zip without unpacking it; the big npm
+file takes about half a minute and a few hundred MB of memory while it
+runs. You can keep chatting meanwhile: the status bar shows
+"importing advisories…" and a notice says how many were imported.
+
+    -*- imported 3177 crates.io advisories — /deps checks a project
+        against them
+
+/deps import also takes an unpacked folder of OSV .json files, a single
+.json file (one record or a list), or the JSON pasted after the command.
+Importing again replaces records with the same id and keeps the rest, so
+download a fresh all.zip now and then to learn about new problems.
+
+CHECKING A PROJECT
+
+    /deps ~/projects/myapp
+
+finds the lockfiles in that folder and its subfolders (up to 6 levels;
+.git, target, node_modules, vendor, virtual environments, build folders
+and hidden folders are skipped) and checks every package listed in them:
+
+    -*- dependency check of ~/projects/myapp (offline, against the
+        advisories you imported):
+          Cargo.lock: 137 crates.io packages
+        3 advisories match:
+          ✗ RUSTSEC-2026-0650: serde_json 1.0.154
+              Parsing Value from untrusted input can overflow stack
+              fixed in 1.0.157 · Cargo.lock
+          ...
+
+or "no known advisories match (crates.io checked)". In an agent chat,
+/deps alone checks the workspace.
+
+Lockfiles it reads:
+
+    Cargo.lock                    registry packages (not git or path ones)
+    package-lock.json             v1, v2 and v3, also npm-shrinkwrap.json
+    yarn.lock                     yarn 1 and yarn 2+ (berry)
+    pnpm-lock.yaml                v5, v6 and v9
+    poetry.lock, uv.lock, pdm.lock, Pipfile.lock
+    requirements*.txt             only lines pinned with ==
+    go.mod                        the require blocks
+    Gemfile.lock
+    composer.lock                 packages and packages-dev
+
+Advisories that give a severity show it in brackets, e.g. [CRITICAL].
+
+If a lockfile's ecosystem has no advisories imported yet, the report says
+so and names the file to download, instead of pretending all is well:
+
+    not checked: no npm advisories imported — download
+    https://osv-vulnerabilities.storage.googleapis.com/npm/all.zip in your
+    browser, then /deps import <that file>
+
+If you imported only a few records (fewer than 200) rather than a whole
+all.zip, the report says "only partly checked".
+
+THE OTHER COMMANDS
+
+    /deps db                list what's imported: how many advisories per
+                            ecosystem, when, and from which file
+    /deps clear             remove all imported advisories
+    /deps clear npm         remove one ecosystem's
+    /deps help              the usage line
+
+The advisories are kept in the data folder (section 17):
+
+    ~/.local/share/chat_killer/advisories/<ecosystem>.json
+
+WHAT IT DOESN'T DO
+
+  * It knows only what was in the files you imported, on the day you
+    downloaded them.
+  * It checks the exact versions in lockfiles. A project without a
+    lockfile (or a requirements.txt with ranges instead of ==) can't be
+    checked, because the versions aren't decided yet.
+  * Versions are compared with semantic versioning for Rust, npm and Go,
+    and with a general rule (1.10 > 1.9, rc before the release, ...) for
+    the others, which covers nearly all real version numbers but not
+    every PyPI or Ruby special case.
+  * A match means a version listed as affected is in the lockfile. It
+    doesn't tell whether your program uses the affected part. The
+    advisory's id (search for it in your browser) has the details.
+  * It doesn't fix anything. To update a package, use the project's own
+    tool, e.g. "cargo update -p serde_json" or "npm update lodash".
 
 ================================================================================
                                end of manual
