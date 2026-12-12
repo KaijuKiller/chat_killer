@@ -175,6 +175,14 @@ enum AgentJob {
     },
 }
 
+/// A /deps check or import running on its own thread.
+pub struct DepsJob {
+    pub session_id: String,
+    /// What it's doing, for the status bar.
+    pub what: &'static str,
+    rx: Receiver<Result<String, String>>,
+}
+
 /// Multiplayer turns waiting for their model (still loading) or for the
 /// current reply to finish.
 pub struct PendingTurns {
@@ -267,6 +275,8 @@ pub struct App {
     #[cfg_attr(not(feature = "agent"), allow(dead_code))]
     agent_tx: mpsc::Sender<AgentResult>,
     agent_rx: Receiver<AgentResult>,
+    /// A /deps check or import running in the background.
+    pub deps_job: Option<DepsJob>,
     #[cfg_attr(not(feature = "agent"), allow(dead_code))]
     agent_ticket: u64,
     /// The file change shown in the approval window.
@@ -359,6 +369,7 @@ impl App {
             sources_cache: HashMap::new(),
             agent_tx,
             agent_rx,
+            deps_job: None,
             agent_ticket: 0,
             #[cfg(feature = "agent")]
             pending_change: None,
@@ -471,6 +482,21 @@ impl App {
         while let Ok(r) = self.agent_rx.try_recv() {
             changed = true;
             self.on_agent_result(r);
+        }
+        if let Some(job) = &self.deps_job
+            && let Ok(r) = job.rx.try_recv()
+        {
+            changed = true;
+            let sid = job.session_id.clone();
+            self.deps_job = None;
+            if let Some(si) = self.sessions.iter().position(|s| s.id == sid) {
+                let (role, text) = match r {
+                    Ok(t) => (Role::Notice, t),
+                    Err(e) => (Role::Error, e),
+                };
+                self.sessions[si].push(Message::new(role, util::sanitize(&text), None));
+                self.save_session_idx(si);
+            }
         }
         while let Ok(ev) = self.rx.try_recv() {
             changed = true;
@@ -1905,6 +1931,132 @@ impl App {
         if let Some(next) = &mut self.generation {
             next.agent_step = g.agent_step;
         }
+    }
+
+    /// /deps: check a project's dependencies against the imported
+    /// advisories (offline), or manage those advisories.
+    fn deps_command(&mut self, arg: &str) {
+        if self.deps_job.is_some() {
+            return self.set_flash("still busy with the last /deps — a moment");
+        }
+        let db = self.paths.root.join("advisories");
+        let arg = arg.trim();
+        let (sub, rest) = match arg.split_once(char::is_whitespace) {
+            Some((a, b)) => (a, b.trim()),
+            None => (arg, ""),
+        };
+        let usage = "usage: /deps [folder] · /deps import <all.zip, folder, .json file, or pasted JSON> · /deps db · /deps clear [ecosystem]";
+        match sub {
+            "import" => {
+                if rest.is_empty() {
+                    return self.error(usage);
+                }
+                let src = rest.to_string();
+                self.deps_spawn("importing advisories", move || {
+                    let r = crate::deps::import(&db, &src, now_secs())?;
+                    let parts: Vec<String> = r
+                        .added
+                        .iter()
+                        .map(|(eco, n)| format!("{n} {eco}"))
+                        .collect();
+                    let skipped = if r.skipped > 0 {
+                        format!(
+                            " ({} records skipped: other ecosystems, withdrawn, or not advisories)",
+                            r.skipped
+                        )
+                    } else {
+                        String::new()
+                    };
+                    Ok(format!(
+                        "imported {} advisories{skipped} — /deps checks a project against them",
+                        parts.join(", ")
+                    ))
+                });
+            }
+            "db" | "status" => self.deps_spawn("reading the advisories", move || {
+                let mut lines = vec![
+                    "imported advisories (offline, in ~/.local/share/chat_killer/advisories):"
+                        .to_string(),
+                ];
+                for eco in crate::deps::ECOSYSTEMS {
+                    lines.push(match crate::deps::load_db(&db, eco) {
+                        Some(d) => format!(
+                            "  {eco}: {} advisories{}, imported {} from {}",
+                            d.advisories.len(),
+                            if d.complete {
+                                ""
+                            } else {
+                                " (only some — not the whole database)"
+                            },
+                            util::fmt_datetime(d.imported),
+                            d.source
+                        ),
+                        None => format!(
+                            "  {eco}: none — download {}",
+                            crate::deps::download_url(eco)
+                        ),
+                    });
+                }
+                lines.push("download a file in your browser, then /deps import <that file>".into());
+                Ok(lines.join("\n"))
+            }),
+            "clear" => {
+                let eco = (!rest.is_empty()).then_some(rest);
+                if let Some(e) = eco
+                    && !crate::deps::ECOSYSTEMS
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(e))
+                {
+                    return self.error(format!(
+                        "unknown ecosystem {e} — one of {}",
+                        crate::deps::ECOSYSTEMS.join(", ")
+                    ));
+                }
+                let n = crate::deps::clear(&db, eco);
+                self.notice(format!("removed the advisories of {n} ecosystem(s)"));
+            }
+            "help" => self.notice(usage),
+            _ => {
+                let folder = if arg.is_empty() {
+                    match &self.cur().agent {
+                        Some(ag) => ag.workspace.clone(),
+                        None => return self.error(format!("which project? {usage}")),
+                    }
+                } else {
+                    util::normalize_path_token(arg)
+                };
+                if !folder.is_dir() {
+                    return self.error(format!("{}: no such folder — {usage}", folder.display()));
+                }
+                let shown = match util::home_dir() {
+                    Some(h) if folder.starts_with(&h) => {
+                        format!("~/{}", folder.strip_prefix(&h).unwrap_or(&folder).display())
+                    }
+                    _ => folder.display().to_string(),
+                };
+                self.deps_spawn("checking dependencies", move || {
+                    let r = crate::deps::check(&folder, &db);
+                    Ok(crate::deps::format_report(&shown, &r))
+                });
+            }
+        }
+    }
+
+    /// Run a /deps job on its own thread; its result appears in this chat.
+    fn deps_spawn(
+        &mut self,
+        what: &'static str,
+        f: impl FnOnce() -> Result<String, String> + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        self.deps_job = Some(DepsJob {
+            session_id: self.cur().id.clone(),
+            what,
+            rx,
+        });
     }
 
     /// /compact: summarise the older messages now.
@@ -3427,6 +3579,7 @@ impl App {
                     action: ConfirmAction::ClearSession,
                 });
             }
+            "deps" => self.deps_command(arg),
             "compact" => self.compact_command(),
             "summary" => self.summary_command(arg),
             "export" | "log" => self.export_log(),
@@ -5852,6 +6005,79 @@ mod tests {
             );
         }
         app.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deps_command() {
+        let root = std::env::temp_dir().join(format!("ck-app-deps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config: root.join("config.json"),
+            sessions: root.join("sessions"),
+            logs: root.join("logs"),
+            engine_log: root.join("engine.log"),
+            ollama_log: root.join("ollama.log"),
+            root: root.clone(),
+        };
+        std::fs::create_dir_all(&paths.sessions).unwrap();
+        let proj = root.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(
+            proj.join("package-lock.json"),
+            r#"{"packages": {"node_modules/minimist": {"version": "1.2.5"}}}"#,
+        )
+        .unwrap();
+        let mut app = App::new(paths);
+        let si = app.current;
+        let last = |app: &App| {
+            app.sessions[si]
+                .messages
+                .last()
+                .map(|m| m.content.clone())
+                .unwrap_or_default()
+        };
+        let finish = |app: &mut App| {
+            let t = Instant::now();
+            while app.deps_job.is_some() && t.elapsed() < Duration::from_secs(20) {
+                app.drain_backend();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(app.deps_job.is_none());
+        };
+        app.run_command("deps");
+        assert!(last(&app).contains("which project?"));
+        app.run_command(&format!("deps {}", proj.display()));
+        assert!(app.deps_job.is_some(), "runs in the background");
+        finish(&mut app);
+        assert!(
+            last(&app).contains("not checked: no npm advisories imported"),
+            "{}",
+            last(&app)
+        );
+        app.run_command(r#"deps import [{"id": "GHSA-xvch-5gv4-984h", "summary": "Prototype Pollution in minimist", "affected": [{"package": {"ecosystem": "npm", "name": "minimist"}, "ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.2.6"}]}]}]}]"#);
+        finish(&mut app);
+        assert!(
+            last(&app).starts_with("imported 1 npm advisories"),
+            "{}",
+            last(&app)
+        );
+        app.run_command(&format!("deps {}", proj.display()));
+        finish(&mut app);
+        assert!(
+            last(&app).contains("✗ GHSA-xvch-5gv4-984h: minimist 1.2.5"),
+            "{}",
+            last(&app)
+        );
+        app.run_command("deps db");
+        finish(&mut app);
+        assert!(
+            last(&app).contains("npm: 1 advisories (only some"),
+            "{}",
+            last(&app)
+        );
+        app.run_command("deps clear npm");
+        assert!(last(&app).contains("removed the advisories of 1 ecosystem"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

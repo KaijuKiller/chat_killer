@@ -1234,6 +1234,15 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             ],
         );
     }
+    if let Some(j) = &app.deps_job {
+        bracket(
+            &mut sp,
+            vec![Span::styled(
+                format!("{} {}…", spinner(app), j.what),
+                s(nt().white),
+            )],
+        );
+    }
     if let Some(w) = &app.agent_wait {
         let what = if w.ask.is_some() {
             format!(
@@ -1987,6 +1996,14 @@ fn draw_help(f: &mut Frame, scroll: u16, area: Rect) {
                 ("/move <N>", "make this session number N"),
                 ("/delete  /clear", "delete / clear the session"),
                 ("/export", "write an IRC-style .log file"),
+                (
+                    "/deps [folder]",
+                    "check dependencies against imported advisories",
+                ),
+                (
+                    "/deps import <file>",
+                    "import OSV advisories (all.zip, folder, JSON)",
+                ),
                 ("/compact", "summarise the older messages now"),
                 ("/summary [clear]", "show / remove this chat's summary"),
                 ("/nick <name>", "change your nick"),

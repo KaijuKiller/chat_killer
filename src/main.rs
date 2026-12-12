@@ -9,6 +9,7 @@ mod app;
 mod backend;
 mod clipboard;
 mod config;
+mod deps;
 mod desktop;
 mod editor;
 mod engine;
