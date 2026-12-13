@@ -522,6 +522,7 @@ pub fn params_from(f: &Form) -> ModelParams {
         thinking: f.get("thinking").to_string(),
         kv_cache: f.get("kv_cache").to_string(),
         bytes_per_token: 0.0,
+        reply_room: 0,
     }
 }
 
@@ -649,6 +650,13 @@ pub fn settings_fields(s: &ServerSettings, gpus: &[GpuInfo], locked: bool) -> Ve
             "Click, scroll, drag to highlight and copy. Off = use your terminal's own selection.",
         ),
         Field::new(
+            "copy_on_select",
+            "Copy on select",
+            s.copy_on_select,
+            Kind::Bool,
+            "On: highlighting text copies it at once. Off: highlight, then Ctrl+C or right-click → Copy.",
+        ),
+        Field::new(
             "context_mode",
             "When a chat is full",
             &s.context_mode,
@@ -733,6 +741,7 @@ pub fn settings_from(f: &Form) -> ServerSettings {
             }
         },
         mouse: f.bool("mouse"),
+        copy_on_select: f.bool("copy_on_select"),
         agent_panel: match f.get("agent_panel") {
             "" => "auto".into(),
             p => p.to_string(),

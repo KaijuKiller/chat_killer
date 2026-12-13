@@ -108,7 +108,33 @@ pub struct Generation {
     pub recalibrated: bool,
     /// This request already is a second try after a prompt that didn't fit.
     pub retried: bool,
+    /// Tokens of the prompt (built-in engine), and of prompt and reply so
+    /// far: for measuring how long the model's replies get.
+    pub prompt_tokens: Option<u64>,
+    pub used: Option<u64>,
+    /// The context window filled mid-reply after this many reply tokens,
+    /// and the engine kept the reply to carry it on.
+    pub context_full: Option<u64>,
+    /// How many times this reply was carried on after filling the window.
+    pub continued: u8,
 }
+
+/// A reply that filled the context window, set aside while room is made
+/// for it (older messages summarised or left out), then carried on.
+pub struct ResumeReply {
+    pub session_id: String,
+    /// The request that wrote it (the engine keeps its tokens under this id).
+    pub gen_id: u64,
+    pub speaker: ModelSource,
+    /// The reply as shown so far.
+    pub msg: Message,
+    /// Its tokens so far, thinking included.
+    pub tokens: usize,
+    pub continued: u8,
+}
+
+/// How often one reply is carried on after filling the context window.
+const MAX_CONTINUES: u8 = 3;
 
 /// Bytes of text and number of messages in a request.
 fn request_size(msgs: &[ChatMsg]) -> (usize, usize) {
@@ -217,6 +243,29 @@ pub struct Pull {
     pub total: u64,
 }
 
+/// The right-click menu in the chat.
+pub struct ContextMenu {
+    /// Where it was opened (its top-left corner, if it fits there).
+    pub x: u16,
+    pub y: u16,
+    pub items: Vec<(MenuAction, &'static str)>,
+    pub sel: usize,
+    /// Where it was drawn on the last frame (for clicks).
+    pub rect: Rect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuAction {
+    /// The highlighted text.
+    Copy,
+    /// One whole message (by index into the session's messages).
+    CopyMessage(usize),
+    /// Highlight one whole message.
+    SelectMessage(usize),
+    /// The whole chat, as /copy all.
+    CopyChat,
+}
+
 /// Screen regions recorded during rendering, used for mouse hit-testing.
 #[derive(Default)]
 pub struct HitAreas {
@@ -277,6 +326,9 @@ pub struct App {
     agent_rx: Receiver<AgentResult>,
     /// A /deps check or import running in the background.
     pub deps_job: Option<DepsJob>,
+    /// A reply waiting to be carried on once there is room for it.
+    pub resume: Option<ResumeReply>,
+    pub menu: Option<ContextMenu>,
     #[cfg_attr(not(feature = "agent"), allow(dead_code))]
     agent_ticket: u64,
     /// The file change shown in the approval window.
@@ -370,6 +422,8 @@ impl App {
             agent_tx,
             agent_rx,
             deps_job: None,
+            resume: None,
+            menu: None,
             agent_ticket: 0,
             #[cfg(feature = "agent")]
             pending_change: None,
@@ -598,6 +652,7 @@ impl App {
                 let Some(g) = self.generation.as_mut().filter(|g| g.id == gen_id) else {
                     return;
                 };
+                g.prompt_tokens = Some(tokens);
                 let (bytes, msgs) = g.sent;
                 let text_tokens = (tokens as usize).saturating_sub(8 * msgs);
                 // Short prompts are mostly template, too little to measure.
@@ -617,10 +672,19 @@ impl App {
             BackendEvent::Usage { gen_id, used, size } => {
                 if let Some(g) = self
                     .generation
-                    .as_ref()
+                    .as_mut()
                     .filter(|g| g.id == gen_id && g.compact.is_none())
                 {
+                    g.used = Some(used);
                     self.usage.insert(g.session_id.clone(), (used, size));
+                }
+            }
+            BackendEvent::ContextFull {
+                gen_id,
+                reply_tokens,
+            } => {
+                if let Some(g) = self.generation.as_mut().filter(|g| g.id == gen_id) {
+                    g.context_full = Some(reply_tokens);
                 }
             }
             BackendEvent::GenDone { gen_id, error } => {
@@ -692,7 +756,13 @@ impl App {
             return;
         }
         let pos = Position::new(m.column, m.row);
+        if self.menu.is_some() {
+            return self.menu_mouse(&m, pos);
+        }
         match m.kind {
+            MouseEventKind::Down(MouseButton::Right) if self.hit.chat.contains(pos) => {
+                self.open_menu(m.column, m.row);
+            }
             MouseEventKind::ScrollUp => self.scroll_by(3),
             MouseEventKind::ScrollDown => self.scroll_by(-3),
             MouseEventKind::Down(MouseButton::Left) if self.hit.chat.contains(pos) => {
@@ -704,7 +774,7 @@ impl App {
                 if let Some(p) = self.chat_pos(m.column, m.row) {
                     if double {
                         self.last_click = None;
-                        self.select_message(p.line);
+                        self.select_message(p.line, self.cfg.server.copy_on_select);
                     } else {
                         self.last_click = Some((Instant::now(), m.column, m.row));
                         self.selection = Some(Selection::at(p));
@@ -736,7 +806,7 @@ impl App {
                     sel.dragging = false;
                     if sel.is_empty() {
                         self.selection = None;
-                    } else {
+                    } else if self.cfg.server.copy_on_select {
                         self.copy_selection();
                     }
                 }
@@ -775,8 +845,8 @@ impl App {
         })
     }
 
-    /// Double-click: select and copy one whole message.
-    fn select_message(&mut self, line: usize) {
+    /// Double-click: highlight one whole message, and copy it if `copy`.
+    fn select_message(&mut self, line: usize, copy: bool) {
         let Some(msg) = self.chat_meta.get(line).map(|m| m.msg) else {
             return;
         };
@@ -799,8 +869,107 @@ impl App {
             },
             dragging: false,
         });
-        if let Some(text) = self.cur().messages.get(msg).map(|m| m.content.clone()) {
+        if copy && let Some(text) = self.cur().messages.get(msg).map(|m| m.content.clone()) {
             self.copy_text(&text);
+        }
+    }
+
+    /// Right-click in the chat: open the menu, with what can be copied there.
+    fn open_menu(&mut self, col: u16, row: u16) {
+        let msg = self
+            .chat_pos(col, row)
+            .and_then(|p| self.chat_meta.get(p.line))
+            .map(|m| m.msg)
+            .filter(|&i| {
+                self.cur()
+                    .messages
+                    .get(i)
+                    .is_some_and(|m| !m.content.is_empty())
+            });
+        let mut items = Vec::new();
+        if self.selection.is_some_and(|s| !s.is_empty()) {
+            items.push((MenuAction::Copy, "Copy"));
+        }
+        if let Some(i) = msg {
+            items.push((MenuAction::CopyMessage(i), "Copy message"));
+            items.push((MenuAction::SelectMessage(i), "Highlight message"));
+        }
+        if !self.cur().messages.is_empty() {
+            items.push((MenuAction::CopyChat, "Copy whole chat"));
+        }
+        if items.is_empty() {
+            return;
+        }
+        self.menu = Some(ContextMenu {
+            x: col,
+            y: row,
+            items,
+            sel: 0,
+            rect: Rect::default(),
+        });
+    }
+
+    /// Mouse events while the right-click menu is open: pick an item, or
+    /// close it by clicking (or scrolling) anywhere else.
+    fn menu_mouse(&mut self, m: &MouseEvent, pos: Position) {
+        let Some(menu) = &mut self.menu else { return };
+        let inner = menu.rect.inner(ratatui::layout::Margin::new(1, 1));
+        let row = inner
+            .contains(pos)
+            .then(|| (m.row - inner.y) as usize)
+            .filter(|&r| r < menu.items.len());
+        match m.kind {
+            MouseEventKind::Moved | MouseEventKind::Drag(_) => {
+                if let Some(r) = row {
+                    menu.sel = r;
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Up(MouseButton::Right) => {
+                if let Some(r) = row {
+                    let action = menu.items[r].0;
+                    self.menu = None;
+                    self.menu_action(action);
+                } else if matches!(m.kind, MouseEventKind::Down(_)) {
+                    self.menu = None;
+                }
+            }
+            MouseEventKind::Down(_) | MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                self.menu = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Keys while the right-click menu is open.
+    fn menu_key(&mut self, key: &KeyEvent) {
+        let Some(menu) = &mut self.menu else { return };
+        let n = menu.items.len();
+        match key.code {
+            KeyCode::Up => menu.sel = (menu.sel + n - 1) % n,
+            KeyCode::Down | KeyCode::Tab => menu.sel = (menu.sel + 1) % n,
+            KeyCode::Enter => {
+                let action = menu.items[menu.sel].0;
+                self.menu = None;
+                self.menu_action(action);
+            }
+            _ => self.menu = None,
+        }
+    }
+
+    fn menu_action(&mut self, action: MenuAction) {
+        match action {
+            MenuAction::Copy => self.copy_selection(),
+            MenuAction::CopyMessage(i) => {
+                if let Some(text) = self.cur().messages.get(i).map(|m| m.content.clone()) {
+                    self.copy_text(&text);
+                }
+            }
+            MenuAction::SelectMessage(i) => {
+                if let Some(line) = self.chat_meta.iter().position(|m| m.msg == i) {
+                    self.select_message(line, false);
+                }
+            }
+            MenuAction::CopyChat => self.run_command("copy all"),
         }
     }
 
@@ -840,6 +1009,9 @@ impl App {
     }
 
     fn on_key(&mut self, key: KeyEvent) {
+        if self.menu.is_some() {
+            return self.menu_key(&key);
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -1657,8 +1829,37 @@ impl App {
     }
 
     /// The request context for `speaker`'s next reply in session `idx`.
+    /// The parameters for `speaker`'s turn in session `idx`: with room for
+    /// the reply waiting to be carried on there, if any.
+    fn turn_params(&self, idx: usize, speaker: &ModelSource) -> ModelParams {
+        let mut p = self.cfg.params_for(speaker);
+        if let Some(r) = self.resume_for(idx, speaker) {
+            let (ctx, _) = context_budget(&p);
+            p.reply_room = p.reply_room.max(r.tokens + ctx / 4);
+        }
+        p
+    }
+
+    fn resume_for(&self, idx: usize, speaker: &ModelSource) -> Option<&ResumeReply> {
+        self.resume
+            .as_ref()
+            .filter(|r| r.session_id == self.sessions[idx].id && &r.speaker == speaker)
+    }
+
+    /// Put a reply that was set aside back in its chat (it won't be carried
+    /// on after all).
+    fn restore_resume(&mut self) {
+        let Some(r) = self.resume.take() else {
+            return;
+        };
+        if let Some(si) = self.sessions.iter().position(|s| s.id == r.session_id) {
+            self.sessions[si].push(r.msg);
+            self.save_session_idx(si);
+        }
+    }
+
     fn turn_context(&self, idx: usize, speaker: &ModelSource) -> (Vec<ChatMsg>, GenOpts) {
-        let params = self.cfg.params_for(speaker);
+        let params = self.turn_params(idx, speaker);
         let session = &self.sessions[idx];
         let use_summary = self.summarising();
         #[cfg_attr(not(feature = "agent"), allow(unused_mut))]
@@ -1706,7 +1907,7 @@ impl App {
         });
         plan_compaction(
             &self.sessions[idx],
-            &self.cfg.params_for(speaker),
+            &self.turn_params(idx, speaker),
             system_cost,
             self.cfg.server.summarise_at,
             force,
@@ -1730,8 +1931,14 @@ impl App {
         {
             return;
         }
-        let params = self.cfg.params_for(&speaker);
-        let (ctx, opts) = self.turn_context(idx, &speaker);
+        let params = self.turn_params(idx, &speaker);
+        let (ctx, mut opts) = self.turn_context(idx, &speaker);
+        let resume = self
+            .resume_for(idx, &speaker)
+            .is_some()
+            .then(|| self.resume.take())
+            .flatten();
+        opts.resume = resume.as_ref().map(|r| r.gen_id);
         // Agent steps always get room for a whole tool call.
         let mut params = params;
         if let Some(ag) = &self.sessions[idx].agent {
@@ -1750,9 +1957,19 @@ impl App {
             .chat(&speaker, ctx, &params, &self.cfg.server, opts)
         {
             Ok(id) => {
-                let mut msg =
-                    Message::new(Role::Assistant, "", Some(self.cfg.display_name(&speaker)));
-                msg.model = Some(speaker.key());
+                let continued = resume.as_ref().map_or(0, |r| r.continued);
+                let msg = match resume {
+                    Some(r) => r.msg,
+                    None => {
+                        let mut msg = Message::new(
+                            Role::Assistant,
+                            "",
+                            Some(self.cfg.display_name(&speaker)),
+                        );
+                        msg.model = Some(speaker.key());
+                        msg
+                    }
+                };
                 let mi = self.sessions[idx].push(msg);
                 self.generation = Some(Generation {
                     id,
@@ -1768,9 +1985,18 @@ impl App {
                     sent,
                     recalibrated: false,
                     retried: false,
+                    prompt_tokens: None,
+                    used: None,
+                    context_full: None,
+                    continued,
                 });
             }
-            Err(e) => self.error(e),
+            Err(e) => {
+                if let Some(r) = resume {
+                    self.sessions[idx].push(r.msg);
+                }
+                self.error(e);
+            }
         }
         self.save_session_idx(idx);
     }
@@ -1837,6 +2063,10 @@ impl App {
             sent,
             recalibrated: false,
             retried: false,
+            prompt_tokens: None,
+            used: None,
+            context_full: None,
+            continued: 0,
         });
         self.save_session_idx(idx);
         Ok(())
@@ -1858,6 +2088,7 @@ impl App {
         let failed = if stopped {
             self.sessions[si].push(Message::new(Role::Notice, "summarising stopped", None));
             self.save_session_idx(si);
+            self.restore_resume();
             return;
         } else if let Some(e) = error {
             Some(e)
@@ -1925,6 +2156,7 @@ impl App {
             return;
         }
         if !self.backend.is_ready_src(&g.speaker) {
+            self.restore_resume();
             return self.notice("the model is no longer loaded");
         }
         self.start_turn_after(si, g.speaker, g.remaining, round);
@@ -2165,6 +2397,56 @@ impl App {
         self.backend.gen_finished(g.id);
         if let Some(c) = g.compact.take() {
             return self.finish_compaction(g, c, error, stopped);
+        }
+        // How long the model's replies get (built-in engine; a reply that was
+        // stopped, or that is carried on, says nothing about that yet).
+        if !stopped
+            && (g.context_full.is_none() || g.continued >= MAX_CONTINUES)
+            && let (Some(prompt), Some(used)) = (g.prompt_tokens, g.used)
+            && self.cfg.note_reply(&g.speaker, used.saturating_sub(prompt))
+        {
+            self.save_config();
+        }
+        // The context window filled up mid-reply: make room (summarise or
+        // leave out older messages, as set), then carry the reply on.
+        if !stopped
+            && error.is_some()
+            && let Some(tokens) = g.context_full
+            && g.continued < MAX_CONTINUES
+            && let Some(si) = self.sessions.iter().position(|s| s.id == g.session_id)
+            && self.sessions[si]
+                .messages
+                .get(g.msg_index)
+                .is_some_and(|m| m.role == Role::Assistant)
+        {
+            let msg = self.sessions[si].messages.remove(g.msg_index);
+            let how = if self.summarising() {
+                "summarising older messages"
+            } else {
+                "leaving out older messages"
+            };
+            self.sessions[si].push(Message::new(
+                Role::Notice,
+                format!(
+                    "{}'s reply filled the context window ({} tokens so far) — {how} to make room, then it carries on",
+                    self.cfg.display_name(&g.speaker),
+                    crate::ui::fmt_tokens(tokens)
+                ),
+                None,
+            ));
+            self.resume = Some(ResumeReply {
+                session_id: g.session_id.clone(),
+                gen_id: g.id,
+                speaker: g.speaker.clone(),
+                msg,
+                tokens: tokens as usize,
+                continued: g.continued + 1,
+            });
+            self.start_turn_after(si, g.speaker, g.remaining, 0);
+            if let Some(next) = &mut self.generation {
+                next.agent_step = g.agent_step;
+            }
+            return;
         }
         // The prompt didn't fit because the model's tokenizer makes more
         // tokens than estimated: now that it's measured, fit the chat again.
@@ -3842,6 +4124,7 @@ fn agent_opts(speaker: &ModelSource, mode: crate::session::AgentMode) -> GenOpts
         stop: vec![TOOL_CLOSE.to_string()],
         special: true,
         raw: force,
+        resume: None,
     }
 }
 
@@ -3894,11 +4177,14 @@ fn context_budget(p: &ModelParams) -> (usize, usize) {
     } else {
         4096
     };
-    let reserve = if p.max_tokens > 0 {
+    let base = if p.max_tokens > 0 {
         (p.max_tokens as usize).min(ctx / 2)
     } else {
         ctx / 4
     };
+    // More for models that write long replies, or to continue a reply that
+    // filled the window; the chat keeps at least a little room.
+    let reserve = base.max(p.reply_room.min(ctx.saturating_sub(512)));
     (ctx, reserve)
 }
 
@@ -5748,6 +6034,10 @@ mod tests {
             sent: (0, 0),
             recalibrated: false,
             retried: false,
+            prompt_tokens: None,
+            used: None,
+            context_full: None,
+            continued: 0,
         });
         let n = app.sessions[si].messages.len();
         app.handle_backend(BackendEvent::Token {
@@ -5889,6 +6179,319 @@ mod tests {
         );
         app.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With a real model that never stops (random weights), every reply
+    /// fills the context window: room is made and the reply carried on, in
+    /// the same message, until it can't be any more.
+    /// CHAT_KILLER_TEST_MODEL=/path/to/model.gguf
+    #[test]
+    #[ignore]
+    fn carries_on_replies_that_fill_the_window() {
+        let Ok(model) = std::env::var("CHAT_KILLER_TEST_MODEL") else {
+            return;
+        };
+        for mode in ["summarise", "trim"] {
+            let root =
+                std::env::temp_dir().join(format!("ck-app-carry-{mode}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            let paths = Paths {
+                config: root.join("config.json"),
+                sessions: root.join("sessions"),
+                logs: root.join("logs"),
+                engine_log: root.join("engine.log"),
+                ollama_log: root.join("ollama.log"),
+                root: root.clone(),
+            };
+            std::fs::create_dir_all(&paths.sessions).unwrap();
+            let mut app = App::new(paths);
+            app.cfg.server.context_mode = mode.into();
+            let src = ModelSource::Gguf(model.clone().into());
+            app.cfg.models.insert(
+                src.key(),
+                crate::config::SavedModel {
+                    source: src.clone(),
+                    params: ModelParams {
+                        ctx_size: 2048,
+                        max_tokens: -1,
+                        ..Default::default()
+                    },
+                    last_used: 0,
+                },
+            );
+            app.do_load(src.clone());
+            let pump = |app: &mut App, until: &dyn Fn(&App) -> bool| {
+                let t = Instant::now();
+                while !until(app) && t.elapsed() < Duration::from_secs(600) {
+                    app.drain_backend();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(until(app), "timed out");
+            };
+            pump(&mut app, &|a| a.backend.is_ready_src(&src));
+            let si = app.current;
+            for i in 0..6 {
+                app.sessions[si].push(Message::new(
+                    Role::User,
+                    format!(
+                        "Question {i}: tell me about the river towns and their bridges. {}",
+                        "Please give examples. ".repeat(3)
+                    ),
+                    Some("john".into()),
+                ));
+                app.sessions[si].push(Message::new(
+                    Role::Assistant,
+                    format!(
+                        "Answer {i}: the towns grew around their bridges. {}",
+                        "Merchants carried grain downstream. ".repeat(3)
+                    ),
+                    Some("tiny".into()),
+                ));
+            }
+            app.send_message("and one more question".into());
+            // Watch the reply grow across the carry-ons.
+            let mut lengths: Vec<usize> = Vec::new();
+            let t = Instant::now();
+            while (app.generation.is_some() || app.pending.is_some() || app.resume.is_some())
+                && t.elapsed() < Duration::from_secs(600)
+            {
+                app.drain_backend();
+                if let Some(g) = &app.generation
+                    && g.compact.is_none()
+                    && let Some(m) = app.sessions[si].messages.get(g.msg_index)
+                {
+                    let n = m.content.len();
+                    if lengths.last().is_none_or(|&l| n > l) {
+                        lengths.push(n);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let s = &app.sessions[si];
+            let log: Vec<String> = s
+                .messages
+                .iter()
+                .skip(13)
+                .map(|m| format!("{:?}: {}", m.role, util::truncate_chars(&m.content, 140)))
+                .collect();
+            let carried = s
+                .messages
+                .iter()
+                .filter(|m| {
+                    m.role == Role::Notice && m.content.contains("filled the context window")
+                })
+                .count();
+            assert!(carried >= 1, "{mode}: {log:#?}");
+            // One reply message, not one per carry-on.
+            let asked = s
+                .messages
+                .iter()
+                .position(|m| m.content == "and one more question")
+                .unwrap();
+            let replies = s.messages[asked..]
+                .iter()
+                .filter(|m| m.role == Role::Assistant)
+                .count();
+            assert_eq!(replies, 1, "{mode}: {log:#?}");
+            if mode == "summarise" {
+                assert!(s.summary.is_some(), "{log:#?}");
+            }
+            // It never stops by itself, so in the end it can't be carried on.
+            assert_eq!(
+                s.messages.last().unwrap().role,
+                Role::Error,
+                "{mode}: {log:#?}"
+            );
+            assert!(app.resume.is_none());
+            eprintln!("{mode}: carried on {carried} times\n{log:#?}");
+            app.shutdown();
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn right_click_menu() {
+        let root = std::env::temp_dir().join(format!("ck-app-menu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config: root.join("config.json"),
+            sessions: root.join("sessions"),
+            logs: root.join("logs"),
+            engine_log: root.join("engine.log"),
+            ollama_log: root.join("ollama.log"),
+            root: root.clone(),
+        };
+        std::fs::create_dir_all(&paths.sessions).unwrap();
+        let mut app = App::new(paths);
+        let si = app.current;
+        app.sessions[si].push(Message::new(Role::User, "hello there", Some("john".into())));
+        app.sessions[si].push(Message::new(
+            Role::Assistant,
+            "General Kenobi",
+            Some("bot".into()),
+        ));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        let mut draw = |app: &mut App| {
+            term.draw(|f| crate::ui::draw(f, app)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..30u16)
+                .map(|y| {
+                    (0..100u16)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<String>>()
+        };
+        let screen = draw(&mut app);
+        let (row, col) = screen
+            .iter()
+            .enumerate()
+            .find_map(|(y, l)| {
+                l.find("General")
+                    .map(|b| (y as u16, l[..b].chars().count() as u16))
+            })
+            .expect("reply on screen");
+        let mouse = |app: &mut App, kind, column, row| {
+            app.on_mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let flash = |app: &App| app.flash.as_ref().map(|f| f.0.clone()).unwrap_or_default();
+        let labels = |app: &App| -> Vec<&'static str> {
+            app.menu
+                .as_ref()
+                .map(|m| m.items.iter().map(|i| i.1).collect())
+                .unwrap_or_default()
+        };
+
+        // Right-click on the reply: copy it, highlight it, or copy the chat.
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Right),
+            col + 2,
+            row,
+        );
+        assert_eq!(
+            labels(&app),
+            ["Copy message", "Highlight message", "Copy whole chat"]
+        );
+        let screen = draw(&mut app);
+        assert!(
+            screen.iter().any(|l| l.contains("Highlight message")),
+            "menu is drawn"
+        );
+        let r = app.menu.as_ref().unwrap().rect;
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            r.x + 2,
+            r.y + 1,
+        );
+        assert!(app.menu.is_none());
+        assert!(
+            flash(&app).starts_with("copied 14 characters"),
+            "{}",
+            flash(&app)
+        );
+
+        // Copy on select off: dragging only highlights.
+        app.cfg.server.copy_on_select = false;
+        app.flash = None;
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), col, row);
+        mouse(
+            &mut app,
+            MouseEventKind::Drag(MouseButton::Left),
+            col + 7,
+            row,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Up(MouseButton::Left),
+            col + 7,
+            row,
+        );
+        assert!(app.selection.is_some_and(|s| !s.is_empty()));
+        assert_eq!(flash(&app), "");
+        // ... and the menu copies it: first item, picked with Enter.
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Right), col, row);
+        assert_eq!(labels(&app)[0], "Copy");
+        app.on_key(KeyEvent::from(KeyCode::Enter));
+        assert!(
+            flash(&app).starts_with("copied 7 characters"),
+            "{}",
+            flash(&app)
+        );
+        assert!(app.selection.is_some(), "stays highlighted");
+        // Double-click highlights the message without copying it.
+        app.flash = None;
+        draw(&mut app);
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            col + 1,
+            row,
+        );
+        mouse(
+            &mut app,
+            MouseEventKind::Down(MouseButton::Left),
+            col + 1,
+            row,
+        );
+        assert!(app.selection.is_some());
+        assert_eq!(flash(&app), "");
+        // Esc, or a click elsewhere, closes the menu and does nothing else.
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Right), col, row);
+        app.on_key(KeyEvent::from(KeyCode::Esc));
+        assert!(app.menu.is_none() && !app.should_quit);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Right), col, row);
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, 0);
+        assert!(app.menu.is_none());
+        // Ctrl+C copies the highlight (and doesn't quit).
+        app.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert!(!app.should_quit);
+        assert!(flash(&app).starts_with("copied"), "{}", flash(&app));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reply_room() {
+        let p = |max_tokens: i64, reply_room: usize| ModelParams {
+            ctx_size: 32000,
+            max_tokens,
+            reply_room,
+            ..Default::default()
+        };
+        assert_eq!(context_budget(&p(-1, 0)), (32000, 8000));
+        assert_eq!(context_budget(&p(-1, 12000)).1, 12000);
+        assert_eq!(context_budget(&p(2000, 0)).1, 2000);
+        // Carrying on a long reply may take nearly all of it.
+        assert_eq!(context_budget(&p(-1, 40000)).1, 31488);
+        // Measured replies: followed quickly upwards, slowly downwards,
+        // and at most half the window.
+        let mut cfg = crate::config::Config::default();
+        let src = ModelSource::Gguf("/m/q.gguf".into());
+        cfg.models.insert(
+            src.key(),
+            crate::config::SavedModel {
+                source: src.clone(),
+                params: p(-1, 0),
+                last_used: 0,
+            },
+        );
+        assert_eq!(cfg.params_for(&src).reply_room, 0);
+        assert!(cfg.note_reply(&src, 4000));
+        assert_eq!(cfg.params_for(&src).reply_room, 5000);
+        assert!(cfg.note_reply(&src, 20000));
+        assert_eq!(cfg.reply_tokens[&src.key()], 12000);
+        assert_eq!(cfg.params_for(&src).reply_room, 15000);
+        assert!(cfg.note_reply(&src, 2000));
+        assert_eq!(cfg.reply_tokens[&src.key()], 11000);
+        cfg.note_reply(&src, 90000);
+        assert_eq!(cfg.params_for(&src).reply_room, 16000);
+        assert!(!cfg.note_reply(&src, 0));
     }
 
     #[test]

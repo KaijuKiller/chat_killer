@@ -104,6 +104,24 @@ pub struct GenOpts {
     /// no end-of-turn markers (for a forced tool call; a lazy one counts as
     /// raw from its trigger on).
     pub raw: bool,
+    /// Carry on the reply of this earlier request, which filled the context
+    /// window (see `BackendEvent::ContextFull`), after a shorter version of
+    /// the same conversation.
+    pub resume: Option<u64>,
+}
+
+/// A reply cut off by a full context window, kept to be carried on.
+struct Resume {
+    gen_id: u64,
+    /// The tokens written so far (after the prompt).
+    tokens: Vec<LlamaToken>,
+    /// Whether it was in the middle of thinking.
+    thinking: bool,
+    /// The text shown so far, and the half-done pieces of the output.
+    reply: String,
+    text: Utf8Stream,
+    turn_end: TurnEnd,
+    produced: usize,
 }
 
 #[allow(clippy::large_enum_variant)] // one command per reply; size is irrelevant
@@ -603,6 +621,7 @@ fn serve(
     ev: &Sender<BackendEvent>,
 ) {
     let mut cached: Vec<LlamaToken> = Vec::new();
+    let mut saved: Option<Resume> = None;
     while let Ok(WorkerCmd::Generate {
         gen_id,
         messages,
@@ -615,6 +634,7 @@ fn serve(
             model,
             &mut ctx,
             &mut cached,
+            &mut saved,
             &messages,
             &params,
             &opts,
@@ -1001,6 +1021,7 @@ fn generate(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
     cached: &mut Vec<LlamaToken>,
+    saved: &mut Option<Resume>,
     messages: &[ChatMsg],
     p: &ModelParams,
     opts: &GenOpts,
@@ -1024,7 +1045,7 @@ fn generate(
             .trim_end()
             .ends_with(prompt.think_start.as_str());
     let mut turn_end = TurnEnd::new(prompt.turn_end);
-    let tokens = vocab.tokenize(prompt.text.as_bytes(), true, true);
+    let mut tokens = vocab.tokenize(prompt.text.as_bytes(), true, true);
     let _ = ev.send(BackendEvent::PromptTokens {
         gen_id,
         tokens: tokens.len() as u64,
@@ -1032,13 +1053,32 @@ fn generate(
     if tokens.is_empty() {
         return Err("the prompt is empty".into());
     }
+    let prompt_len = tokens.len();
+    // Carrying on a cut-off reply: its tokens follow the (shorter) prompt.
+    let resume = match opts.resume {
+        None => None,
+        Some(id) => match saved.take() {
+            Some(r) if r.gen_id == id => Some(r),
+            _ => return Err("the cut-off reply can't be carried on any more".into()),
+        },
+    };
+    if let Some(r) = &resume {
+        tokens.extend_from_slice(&r.tokens);
+    }
     let n_ctx = ctx.n_ctx() as usize;
     if tokens.len() + 8 > n_ctx {
-        return Err(format!(
-            "the conversation ({} tokens) does not fit in the context window ({n_ctx} tokens) — \
-             raise Context size (F3) or start a new session",
-            tokens.len()
-        ));
+        return Err(match &resume {
+            Some(r) => format!(
+                "the reply alone ({} tokens) nearly fills the context window ({n_ctx} tokens) — \
+                 set Thinking lower or raise Context size (F3)",
+                r.tokens.len()
+            ),
+            None => format!(
+                "the conversation ({} tokens) does not fit in the context window ({n_ctx} tokens) — \
+                 raise Context size (F3) or start a new session",
+                tokens.len()
+            ),
+        });
     }
 
     // Reuse the part of the KV cache that matches the new prompt. At least
@@ -1123,11 +1163,39 @@ fn generate(
     let mut text = Utf8Stream::default();
     let mut logits_idx = batch.n_tokens() - 1;
     let mut produced = 0usize;
+    if let Some(r) = resume {
+        vis.thinking = r.thinking;
+        reply = r.reply;
+        text = r.text;
+        turn_end = r.turn_end;
+        produced = r.produced;
+    }
     while produced < max_new {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
         if cached.len() >= n_ctx {
+            // Kept to be carried on, unless it's in the middle of a tool
+            // call (its grammar can't be picked up again).
+            let in_call = vis.in_call
+                || (has_grammar && opts.trigger.as_deref().is_some_and(|t| reply.contains(t)));
+            if !in_call {
+                let tokens = cached[prompt_len.min(cached.len())..].to_vec();
+                let reply_tokens = tokens.len() as u64;
+                *saved = Some(Resume {
+                    gen_id,
+                    tokens,
+                    thinking: vis.thinking,
+                    reply: std::mem::take(&mut reply),
+                    text: std::mem::take(&mut text),
+                    turn_end: std::mem::take(&mut turn_end),
+                    produced,
+                });
+                let _ = ev.send(BackendEvent::ContextFull {
+                    gen_id,
+                    reply_tokens,
+                });
+            }
             return Err(format!(
                 "the context window ({n_ctx} tokens) is full, so the reply was cut short — \
                  raise Context size (F3) or start a new session"

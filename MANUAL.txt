@@ -5,7 +5,7 @@
                      An IRC-style terminal chat client for
                         local large language models
 
-                              User Manual  -  v0.6.8
+                              User Manual  -  v0.6.9
 
 ================================================================================
 
@@ -167,8 +167,8 @@ WHICH DOWNLOAD?
   Each comes in two forms with exactly the same contents. Use whichever
   you like:
 
-    chat_killer-0.6.8-x86_64                  the single-file version
-    chat_killer-0.6.8-1-x86_64.pkg.tar.zst    the Arch Linux package
+    chat_killer-0.6.9-x86_64                  the single-file version
+    chat_killer-0.6.9-1-x86_64.pkg.tar.zst    the Arch Linux package
 
 WHAT'S INSIDE
 
@@ -188,13 +188,13 @@ WHAT'S INSIDE
 
 OPTION A: THE SINGLE FILE
 
-    chmod +x chat_killer-0.6.8-x86_64
-    ./chat_killer-0.6.8-x86_64
+    chmod +x chat_killer-0.6.9-x86_64
+    ./chat_killer-0.6.9-x86_64
 
   That's all. To run it as "chat_killer" from anywhere, copy it into a
   folder on your PATH:
 
-    install -m755 chat_killer-0.6.8-x86_64 ~/.local/bin/chat_killer
+    install -m755 chat_killer-0.6.9-x86_64 ~/.local/bin/chat_killer
 
   How it works: the file is a small launcher with the real program and
   its libraries packed inside. On the first run of each version it
@@ -213,7 +213,7 @@ OPTION A: THE SINGLE FILE
 
   To start it from your applications menu, run once:
 
-    ./chat_killer-0.6.8-x86_64 --install-desktop
+    ./chat_killer-0.6.9-x86_64 --install-desktop
 
   This adds a menu entry and icon for you only, in
   ~/.local/share/applications and ~/.local/share/icons, pointing at the
@@ -223,7 +223,7 @@ OPTION A: THE SINGLE FILE
 
 OPTION B: THE ARCH LINUX PACKAGE
 
-    sudo pacman -U chat_killer-0.6.8-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-0.6.9-1-x86_64.pkg.tar.zst
 
   This installs (and pacman tracks):
 
@@ -820,6 +820,9 @@ messages until a budget is used up:
     English text and code (see MEASURING THE TOKENIZER below).
   * It leaves room for the reply: the Max tokens value (up to half the
     context), or a quarter of the context if Max tokens is unlimited.
+    For a model whose replies tend to be longer (thinking included,
+    measured as you chat and kept in config.json as "reply_tokens"),
+    the room grows to fit them, up to half the context.
   * The system prompt and nickname count against the budget too.
   * If Context size is 0 ("model default"), 4096 is assumed for this
     estimate.
@@ -888,6 +891,32 @@ and the next older messages are summarised together into a new one.
 
 Switching to "trim" leaves summaries unused but keeps them; switching
 back uses them again.
+
+WHEN A REPLY FILLS THE WINDOW
+
+Room for a reply is kept free before it starts, but a reply can still
+grow past it, especially with Thinking on: the hidden thinking counts
+too, and can run to many thousands of tokens. When the context window
+fills up in the middle of a reply (built-in engine), the reply isn't
+lost:
+
+    -*- Qwen's reply filled the context window (13.1k tokens so far) —
+        summarising older messages to make room, then it carries on
+
+The older messages are summarised (with "summarise") or left out (with
+"trim"), with the reply's own size counted in, and the model carries
+the reply on from exactly where it stopped, in the same message. This
+can happen up to three times per reply. Reading the shortened chat and
+the reply so far again takes a moment.
+
+If the reply alone nearly fills the context window, it can't be carried
+on:
+
+    the reply alone (31,400 tokens) nearly fills the context window
+    (32768 tokens) — set Thinking lower or raise Context size (F3)
+
+Setting Thinking (F3) to low or off is the surest way to avoid this; it
+also makes replies start much sooner.
 
 Two consecutive messages from the same side (for example, two of your
 messages in a row after a failed reply) are joined into one. The
@@ -1160,6 +1189,12 @@ parameter menu (section 12).
   Mouse support
       On or off (Enter or Space toggles it). Takes effect immediately.
       Needed for highlighting and copying with the mouse (section 15).
+      Default: on
+
+  Copy on select
+      On: highlighting text with the mouse copies it as soon as you let
+      go, and double-clicking a message copies it. Off: they only
+      highlight; copy with Ctrl+C or the right-click menu (section 15).
       Default: on
 
   When a chat is full
@@ -1531,7 +1566,9 @@ lines and messages as you like.
   * Drag past the top or bottom edge of the chat to scroll while you
     select, to reach text that is off screen.
   * Release the button to copy the highlighted text. The status bar
-    confirms it, e.g. "copied 105 characters to the clipboard".
+    confirms it, e.g. "copied 105 characters to the clipboard". With
+    Settings (F2) -> Copy on select off, releasing only highlights;
+    copy with Ctrl+C or the right-click menu.
   * The highlight stays on screen until you click somewhere, press Esc,
     switch sessions or resize the window.
   * A single click without dragging just clears any highlight.
@@ -1550,11 +1587,31 @@ COPYING WHOLE MESSAGES
 
   Double-click            Copies one entire message exactly as it was
                           written (no time or nick prefix), and
-                          highlights it.
+                          highlights it. (With Copy on select off: only
+                          highlights it.)
   Ctrl+Y                  Copies the model's most recent reply.
   /copy                   Same as Ctrl+Y. (/yank works too.)
   /copy 2                 Copies the 2nd most recent reply (any N).
   /copy all               Copies the whole session as an IRC-style log.
+
+THE RIGHT-CLICK MENU
+
+Right-click anywhere in the chat for a menu:
+
+    ┌───────────────────┐
+    │ Copy              │   the highlighted text (if any)
+    │ Copy message      │   the message you clicked on, as written
+    │ Highlight message │   highlight that message (no copy)
+    │ Copy whole chat   │   the whole session, as /copy all
+    └───────────────────┘
+
+Click an item, or use Up/Down and Enter. Esc or a click anywhere else
+closes it. It works whether Copy on select is on or off.
+
+If your terminal shows its own menu on right-click instead, it keeps
+right-clicks for itself; look in its settings for what right-click
+does. (Holding Shift while clicking usually goes to the terminal, not
+to chat_killer.)
 
 CTRL+C
 
@@ -1843,7 +1900,7 @@ STOPPING A REPLY
     The model is newer than the llama.cpp built into your chat_killer:
     either its architecture or the way its tokenizer splits text. The
     version "chat_killer --version" shows which llama.cpp it has, e.g.
-    "chat_killer 0.6.8 (llama.cpp 8b8de44)". Brand-new model families
+    "chat_killer 0.6.9 (llama.cpp 8b8de44)". Brand-new model families
     need a chat_killer built with a newer llama.cpp; until then, run the
     model through Ollama if Ollama already supports it. (0.4.1 added
     Inkling 2; 0.6.4 added Qwen 4.)
@@ -2066,6 +2123,7 @@ Everything is broken and I want a fresh start
   SIDEBAR FOCUS          Tab            HIDE SIDEBAR   Ctrl+B
   SCROLL                 PgUp / PgDn, Shift+Up/Down, mouse wheel
   HIGHLIGHT & COPY       drag in chat   COPY MESSAGE   double-click
+  COPY MENU              right-click in the chat (F2: Copy on select)
   COPY LAST REPLY        Ctrl+Y, /copy  COPY SESSION   /copy all
   EXPORT LOG             /export        UNLOAD         /unload
   THEME                  F2, /theme     LIST THEMES    /theme
@@ -2329,13 +2387,13 @@ INSTALLING
 
   It comes as its own files, next to the normal ones:
 
-    chat_killer-agent-0.6.8-x86_64                  single file
-    chat_killer-agent-0.6.8-1-x86_64.pkg.tar.zst    Arch package
+    chat_killer-agent-0.6.9-x86_64                  single file
+    chat_killer-agent-0.6.9-1-x86_64.pkg.tar.zst    Arch package
 
   (and the same for aarch64). Install exactly like chat_killer
   (section 3), e.g.
 
-    sudo pacman -U chat_killer-agent-0.6.8-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-agent-0.6.9-1-x86_64.pkg.tar.zst
 
   and start it with:  chat_killer-agent
 
