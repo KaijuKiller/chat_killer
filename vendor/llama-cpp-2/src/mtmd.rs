@@ -900,6 +900,42 @@ impl MtmdInputChunk<'_> {
         }
     }
 
+    /// Evaluate just this chunk: decode its text tokens, or encode and decode
+    /// its media, starting at position `n_past`. Returns the new `n_past`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `MtmdEvalError::EvalFailure` if encoding or decoding fails.
+    pub fn eval_single(
+        &self,
+        mtmd_ctx: &mut MtmdContext,
+        llama_ctx: &mut LlamaContext,
+        n_past: llama_cpp_sys_2::llama_pos,
+        seq_id: llama_cpp_sys_2::llama_seq_id,
+        n_batch: i32,
+        logits_last: bool,
+    ) -> Result<llama_cpp_sys_2::llama_pos, MtmdEvalError> {
+        // The helper adds to this for text chunks, so it starts at n_past.
+        let mut new_n_past: llama_cpp_sys_2::llama_pos = n_past;
+        let result = unsafe {
+            llama_cpp_sys_2::mtmd_helper_eval_chunk_single(
+                mtmd_ctx.context.as_mut_ptr(),
+                llama_ctx.context.as_mut_ptr(),
+                self.chunk.as_ptr(),
+                n_past,
+                seq_id,
+                n_batch,
+                logits_last,
+                &raw mut new_n_past,
+            )
+        };
+        if result == 0 {
+            Ok(new_n_past)
+        } else {
+            Err(MtmdEvalError::EvalFailure(result))
+        }
+    }
+
     /// Create a copy of this chunk that you own.
     ///
     /// This is useful if you want to use custom logic to handle the chunk

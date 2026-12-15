@@ -206,6 +206,7 @@ fn selftest(model: &std::path::Path) -> ExitCode {
     let messages = vec![ChatMsg {
         role: "user",
         content: "Say hello in one short sentence.".into(),
+        images: Vec::new(),
     }];
     let cancel = Arc::new(AtomicBool::new(false));
     let start = Instant::now();
@@ -250,6 +251,7 @@ fn selftest(model: &std::path::Path) -> ExitCode {
         let messages = vec![ChatMsg {
             role: "user",
             content: "List the files in the workspace.".into(),
+            images: Vec::new(),
         }];
         let opts = engine::GenOpts {
             grammar: Some(agent::grammar(session::AgentMode::Read)),

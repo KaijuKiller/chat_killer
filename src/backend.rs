@@ -60,10 +60,12 @@ impl ModelSource {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ChatMsg {
     pub role: &'static str,
     pub content: String,
+    /// Image files shown to the model with this message, in order.
+    pub images: Vec<std::path::PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +83,8 @@ pub enum BackendEvent {
         load_id: u64,
         /// Where the model runs, e.g. "CPU" or "GPU: Radeon RX 7600 (Vulkan)".
         device: String,
+        /// Whether it can see images.
+        vision: crate::engine::Vision,
     },
     LoadFailed {
         load_id: u64,
@@ -99,6 +103,8 @@ pub enum BackendEvent {
     PromptTokens {
         gen_id: u64,
         tokens: u64,
+        /// How many of them are images.
+        media: u64,
     },
     /// The context window filled up while the reply was being written
     /// (`reply_tokens` so far, thinking included). Sent before the GenDone
@@ -389,6 +395,7 @@ pub enum SlotState {
     /// `device` says where it runs ("CPU", "GPU: …"); empty for Ollama.
     Ready {
         device: String,
+        vision: crate::engine::Vision,
     },
 }
 
@@ -405,6 +412,7 @@ impl Slot {
             source,
             state: SlotState::Ready {
                 device: device.into(),
+                vision: crate::engine::Vision::None,
             },
             load_id: 0,
         }
@@ -550,6 +558,7 @@ impl Backend {
                         Ok(_) => BackendEvent::LoadReady {
                             load_id,
                             device: String::new(),
+                            vision: crate::engine::Vision::None,
                         },
                         Err(e) => BackendEvent::LoadFailed { load_id, error: e },
                     };
@@ -583,9 +592,10 @@ impl Backend {
         };
         let source = self.slots[i].source.clone();
         match ev {
-            BackendEvent::LoadReady { device, .. } => {
+            BackendEvent::LoadReady { device, vision, .. } => {
                 self.slots[i].state = SlotState::Ready {
                     device: device.clone(),
+                    vision: vision.clone(),
                 }
             }
             _ => {

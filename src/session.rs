@@ -143,6 +143,30 @@ pub struct Message {
     /// chats know whose message is whose even after a nickname change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Images attached to the message (copies kept with the chat).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageRef>,
+}
+
+/// An image attached to a message: a copy stored in the chat's image folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRef {
+    /// The stored copy's file name (its content hash and extension).
+    pub file: String,
+    /// The name of the file that was attached.
+    pub name: String,
+    pub bytes: u64,
+}
+
+impl ImageRef {
+    /// How the image is shown in the chat, and to models as text.
+    pub fn label(&self) -> String {
+        format!(
+            "[image: {} · {}]",
+            self.name,
+            crate::util::human_bytes(self.bytes)
+        )
+    }
 }
 
 impl Message {
@@ -153,6 +177,7 @@ impl Message {
             ts: now_secs(),
             nick,
             model: None,
+            images: Vec::new(),
         }
     }
 }

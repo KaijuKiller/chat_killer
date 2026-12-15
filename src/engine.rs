@@ -11,6 +11,10 @@
 //!
 //! The tokens already processed for the previous reply are kept in the KV
 //! cache, so a follow-up message only needs to process the new part.
+//!
+//! A model with a vision projector (an "mmproj" GGUF file) also sees the
+//! images attached to messages, through llama.cpp's multimodal library. An
+//! image takes up a run of cells in the KV cache, kept like the text tokens.
 
 use crate::backend::{BackendEvent, ChatMsg};
 use crate::config::ModelParams;
@@ -20,6 +24,10 @@ use llama_cpp_2::llama_backend::LlamaBackend;
 use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
+use llama_cpp_2::mtmd::{
+    MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputChunkType, MtmdInputChunks, MtmdInputText,
+    mtmd_default_marker,
+};
 use llama_cpp_2::sampling::LlamaSampler;
 use llama_cpp_2::token::LlamaToken;
 use llama_cpp_2::vocab::LlamaVocab;
@@ -122,6 +130,81 @@ struct Resume {
     text: Utf8Stream,
     turn_end: TurnEnd,
     produced: usize,
+}
+
+/// One entry of the prompt as it sits in the KV cache: a text token, or a
+/// whole image (which fills `n_tokens` cells and moves the position on by
+/// `n_pos`; the two differ for models with M-RoPE such as Qwen-VL).
+#[derive(Clone, Debug)]
+enum Unit {
+    Tok(LlamaToken),
+    Media {
+        /// The image's content hash (two images are the same if it matches).
+        id: String,
+        n_tokens: usize,
+        n_pos: i32,
+        /// Where it is in this request's chunks (not part of its identity).
+        chunk: usize,
+    },
+}
+
+impl PartialEq for Unit {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Unit::Tok(a), Unit::Tok(b)) => a == b,
+            (
+                Unit::Media {
+                    id: a,
+                    n_tokens: na,
+                    n_pos: pa,
+                    ..
+                },
+                Unit::Media {
+                    id: b,
+                    n_tokens: nb,
+                    n_pos: pb,
+                    ..
+                },
+            ) => a == b && na == nb && pa == pb,
+            _ => false,
+        }
+    }
+}
+
+impl Unit {
+    fn cells(&self) -> usize {
+        match self {
+            Unit::Tok(_) => 1,
+            Unit::Media { n_tokens, .. } => *n_tokens,
+        }
+    }
+    fn positions(&self) -> i32 {
+        match self {
+            Unit::Tok(_) => 1,
+            Unit::Media { n_pos, .. } => *n_pos,
+        }
+    }
+}
+
+/// KV cache cells taken by these units.
+fn cells(units: &[Unit]) -> usize {
+    units.iter().map(Unit::cells).sum()
+}
+
+/// The position after these units.
+fn positions(units: &[Unit]) -> i32 {
+    units.iter().map(Unit::positions).sum()
+}
+
+/// The text tokens among these units.
+fn text_tokens(units: &[Unit]) -> Vec<LlamaToken> {
+    units
+        .iter()
+        .filter_map(|u| match u {
+            Unit::Tok(t) => Some(*t),
+            Unit::Media { .. } => None,
+        })
+        .collect()
 }
 
 #[allow(clippy::large_enum_variant)] // one command per reply; size is irrelevant
@@ -372,6 +455,7 @@ fn choose_gpus(
     path: &Path,
     placement: &Placement,
     p: &ModelParams,
+    extra: usize,
 ) -> Result<Option<Vec<GpuInfo>>, String> {
     let gpus = list_gpus();
     if p.gpu_layers == 0 || gpus.is_empty() {
@@ -394,7 +478,7 @@ fn choose_gpus(
             // the one running the fewest of our models, then the tightest
             // fit (keeping big GPUs free for big models). If none can hold
             // it whole, split it across all of them.
-            let need = file_size(path) + fit_margin();
+            let need = file_size(path) + extra + fit_margin();
             let best = gpus
                 .iter()
                 .filter(|g| g.free >= need)
@@ -412,10 +496,12 @@ fn choose_gpus(
 /// Load a model where the placement says, fitting it to free GPU memory.
 /// Returns the model and a short description of where it runs.
 /// Loads a model; also returns the GPU it sits on wholly, if any.
+/// `extra` is GPU memory to leave for something else (the vision projector).
 fn load_model(
     path: &Path,
     p: &ModelParams,
     placement: &Placement,
+    extra: usize,
 ) -> Result<(LlamaModel, String, Option<usize>), String> {
     check_gguf(path)?;
     let backend = backend()?;
@@ -427,7 +513,7 @@ fn load_model(
         )
     };
 
-    let Some(gpus) = choose_gpus(path, placement, p)? else {
+    let Some(gpus) = choose_gpus(path, placement, p, extra)? else {
         let mp = LlamaModelParams::default().with_n_gpu_layers(0);
         let model = LlamaModel::load_from_file(backend, path, &mp).map_err(|e| cannot(&e))?;
         return Ok((model, "CPU".into(), None));
@@ -456,7 +542,7 @@ fn load_model(
             .with_n_ctx(NonZeroU32::new(ctx))
             .with_type_k(kv)
             .with_type_v(kv);
-        let mut margins = vec![fit_margin(); llama_cpp_2::max_devices().max(1)];
+        let mut margins = vec![fit_margin() + extra; llama_cpp_2::max_devices().max(1)];
         if mp
             .as_mut()
             .fit_params(&cpath, &mut cparams, &mut margins, 512, 2)
@@ -521,7 +607,15 @@ fn worker(
     params: ModelParams,
     placement: Placement,
 ) {
-    let (model, device, on_gpu) = match load_model(&path, &params, &placement) {
+    let projector = match find_projector(&path, &params.mmproj) {
+        Ok(p) => p,
+        Err(error) => {
+            let _ = ev.send(BackendEvent::LoadFailed { load_id, error });
+            return;
+        }
+    };
+    let extra = projector.as_deref().map_or(0, file_size);
+    let (model, device, on_gpu) = match load_model(&path, &params, &placement, extra) {
         Ok(m) => m,
         Err(error) => {
             let _ = ev.send(BackendEvent::LoadFailed { load_id, error });
@@ -564,11 +658,128 @@ fn worker(
     if let Some(g) = on_gpu {
         gpu_use_add(g, 1);
     }
+    let (mtmd, vision) = match &projector {
+        None => (None, Vision::None),
+        Some(proj) => load_projector(&model, proj, &params, !device.starts_with("CPU")),
+    };
     let device = device + &kv_note;
-    let _ = ev.send(BackendEvent::LoadReady { load_id, device });
-    serve(&model, ctx, &rx, &ev);
+    let _ = ev.send(BackendEvent::LoadReady {
+        load_id,
+        device,
+        vision,
+    });
+    serve(&model, ctx, mtmd, &rx, &ev);
     if let Some(g) = on_gpu {
         gpu_use_add(g, -1);
+    }
+}
+
+/// Whether a loaded model can see images.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Vision {
+    /// No vision projector was found or chosen.
+    None,
+    /// It sees images, through this projector file (its name).
+    Ready(String),
+    /// A projector was found but can't be used, and why.
+    Failed(String),
+}
+
+/// The vision projector to load with a model: `setting` is the model's
+/// "Vision projector" parameter — empty for automatic (an *mmproj*.gguf file
+/// in the model's folder, the one whose name is most like the model's),
+/// "none", or a file.
+pub fn find_projector(model: &Path, setting: &str) -> Result<Option<PathBuf>, String> {
+    let setting = setting.trim();
+    if setting.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    if !setting.is_empty() {
+        let p = crate::util::expand_tilde(setting);
+        return if p.is_file() {
+            Ok(Some(p))
+        } else {
+            Err(format!(
+                "the vision projector {} was not found — fix Vision projector (F3), or set it to none",
+                p.display()
+            ))
+        };
+    }
+    let lower = |p: &Path| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().to_lowercase())
+            .unwrap_or_default()
+    };
+    let name = lower(model);
+    if name.contains("mmproj") {
+        return Ok(None);
+    }
+    let Some(dir) = model.parent() else {
+        return Ok(None);
+    };
+    let Ok(entries) = std::fs::read_dir(if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    }) else {
+        return Ok(None);
+    };
+    let mut found: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            let n = lower(p);
+            n.contains("mmproj") && n.ends_with(".gguf") && p.is_file()
+        })
+        .collect();
+    found.sort();
+    // The most shared leading characters wins; the first name on a tie.
+    let shared = |p: &PathBuf| {
+        lower(p)
+            .chars()
+            .zip(name.chars())
+            .take_while(|(a, b)| a == b)
+            .count()
+    };
+    let best =
+        found
+            .iter()
+            .map(|p| (shared(p), p))
+            .fold(None::<(usize, &PathBuf)>, |best, (n, p)| match best {
+                Some((b, _)) if b >= n => best,
+                _ => Some((n, p)),
+            });
+    Ok(best.map(|(_, p)| p.clone()))
+}
+
+fn load_projector(
+    model: &LlamaModel,
+    path: &Path,
+    p: &ModelParams,
+    gpu: bool,
+) -> (Option<MtmdContext>, Vision) {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let params = MtmdContextParams {
+        use_gpu: gpu,
+        print_timings: false,
+        n_threads: threads(p),
+        media_marker: CString::new(mtmd_default_marker()).unwrap_or_default(),
+        image_min_tokens: -1,
+        image_max_tokens: -1,
+    };
+    match MtmdContext::init_from_file(&path.to_string_lossy(), model, &params) {
+        Ok(m) if m.support_vision() => (Some(m), Vision::Ready(name)),
+        Ok(_) => (None, Vision::Failed(format!("{name} has no image support"))),
+        Err(_) => (
+            None,
+            Vision::Failed(format!(
+                "the vision projector {name} could not be loaded — it may be for another model \
+                 (see engine.log; set Vision projector in F3)"
+            )),
+        ),
     }
 }
 
@@ -588,12 +799,16 @@ pub fn auto_threads() -> i32 {
     (if n >= 4 { n / 2 } else { n }).max(1) as i32
 }
 
-fn context_params(model: &LlamaModel, p: &ModelParams) -> LlamaContextParams {
-    let threads = if p.threads > 0 {
+fn threads(p: &ModelParams) -> i32 {
+    if p.threads > 0 {
         p.threads.min(4096) as i32
     } else {
         auto_threads()
-    };
+    }
+}
+
+fn context_params(model: &LlamaModel, p: &ModelParams) -> LlamaContextParams {
+    let threads = threads(p);
     let kv = kv_cache_type(&p.kv_cache);
     LlamaContextParams::default()
         .with_n_ctx(NonZeroU32::new(effective_ctx(model, p)))
@@ -617,10 +832,11 @@ fn kv_cache_type(s: &str) -> KvCacheType {
 fn serve(
     model: &LlamaModel,
     mut ctx: LlamaContext<'_>,
+    mut mtmd: Option<MtmdContext>,
     rx: &Receiver<WorkerCmd>,
     ev: &Sender<BackendEvent>,
 ) {
-    let mut cached: Vec<LlamaToken> = Vec::new();
+    let mut cached: Vec<Unit> = Vec::new();
     let mut saved: Option<Resume> = None;
     while let Ok(WorkerCmd::Generate {
         gen_id,
@@ -633,6 +849,7 @@ fn serve(
         let result = generate(
             model,
             &mut ctx,
+            mtmd.as_mut(),
             &mut cached,
             &mut saved,
             &messages,
@@ -644,7 +861,7 @@ fn serve(
         );
         let _ = ev.send(BackendEvent::Usage {
             gen_id,
-            used: cached.len() as u64,
+            used: cells(&cached) as u64,
             size: u64::from(ctx.n_ctx()),
         });
         let error = if cancel.load(Ordering::Relaxed) {
@@ -667,6 +884,128 @@ struct Prompt {
     think_ends: Vec<String>,
     /// Structural tokens of the format (message headers), never shown.
     structural: Vec<String>,
+}
+
+/// Text standing in for an image when the model can't see images.
+const UNSEEN_IMAGE: &str = "[An image was attached here, but this model can't see images.]";
+
+/// The messages with their images written into the text: a media marker per
+/// image (where llama.cpp's multimodal library puts the image), or a note if
+/// the model can't see images.
+fn with_images(msgs: &[ChatMsg], vision: bool) -> Vec<ChatMsg> {
+    let marker = mtmd_default_marker();
+    msgs.iter()
+        .map(|m| {
+            // A marker typed in a message must not count as an image.
+            let mut content = m.content.replace(marker, "<_media_>");
+            if !m.images.is_empty() {
+                let one = if vision { marker } else { UNSEEN_IMAGE };
+                let head = vec![one; m.images.len()].join("\n");
+                content = if content.is_empty() {
+                    head
+                } else {
+                    format!("{head}\n{content}")
+                };
+            }
+            ChatMsg {
+                role: m.role,
+                content,
+                images: Vec::new(),
+            }
+        })
+        .collect()
+}
+
+/// The prompt as units, and the chunks its images are evaluated from.
+struct Input {
+    units: Vec<Unit>,
+    chunks: Option<MtmdInputChunks>,
+    /// KV cache cells taken by images.
+    media_cells: usize,
+}
+
+/// Tokenize a formatted prompt, with the conversation's images if the model
+/// can see them.
+fn tokenize_prompt(
+    model: &LlamaModel,
+    mtmd: Option<&MtmdContext>,
+    text: &str,
+    msgs: &[ChatMsg],
+) -> Result<Input, String> {
+    let images: Vec<&PathBuf> = msgs.iter().flat_map(|m| &m.images).collect();
+    let Some(mtmd) = mtmd.filter(|_| !images.is_empty()) else {
+        let units = model
+            .vocab()
+            .tokenize(text.as_bytes(), true, true)
+            .into_iter()
+            .map(Unit::Tok)
+            .collect();
+        return Ok(Input {
+            units,
+            chunks: None,
+            media_cells: 0,
+        });
+    };
+    if text.matches(mtmd_default_marker()).count() != images.len() {
+        return Err("the model's chat template left out an attached image".into());
+    }
+    let mut bitmaps = Vec::with_capacity(images.len());
+    for path in images {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let data = std::fs::read(path).map_err(|e| format!("cannot read the image {name}: {e}"))?;
+        // Only images go to llama.cpp (which would try other files as video
+        // with outside programs).
+        if let Some(why) = crate::util::image_problem(&data) {
+            return Err(format!("cannot read the image {name}: {why}"));
+        }
+        // (Its id is a hash of the file, for the cache.)
+        let bitmap = MtmdBitmap::from_buffer(mtmd, &data, false)
+            .map_err(|_| format!("cannot read the image {name}: the file is damaged"))?;
+        bitmaps.push(bitmap);
+    }
+    let refs: Vec<&MtmdBitmap> = bitmaps.iter().collect();
+    let chunks = mtmd
+        .tokenize(
+            MtmdInputText {
+                text: text.to_string(),
+                add_special: true,
+                parse_special: true,
+            },
+            &refs,
+        )
+        .map_err(|e| format!("could not prepare the images: {e}"))?;
+    let mut units = Vec::new();
+    let mut media_cells = 0;
+    for i in 0..chunks.len() {
+        let Some(c) = chunks.get(i) else { continue };
+        match c.chunk_type() {
+            MtmdInputChunkType::Text => {
+                units.extend(
+                    c.text_tokens()
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|&t| Unit::Tok(t)),
+                );
+            }
+            MtmdInputChunkType::Image | MtmdInputChunkType::Audio => {
+                media_cells += c.n_tokens();
+                units.push(Unit::Media {
+                    id: c.id().unwrap_or_default(),
+                    n_tokens: c.n_tokens(),
+                    n_pos: c.n_positions(),
+                    chunk: i,
+                });
+            }
+        }
+    }
+    Ok(Input {
+        units,
+        chunks: Some(chunks),
+        media_cells,
+    })
 }
 
 /// Format the conversation with the model's own chat template.
@@ -1020,7 +1359,8 @@ impl Visibility {
 fn generate(
     model: &LlamaModel,
     ctx: &mut LlamaContext<'_>,
-    cached: &mut Vec<LlamaToken>,
+    mut mtmd: Option<&mut MtmdContext>,
+    cached: &mut Vec<Unit>,
     saved: &mut Option<Resume>,
     messages: &[ChatMsg],
     p: &ModelParams,
@@ -1030,7 +1370,8 @@ fn generate(
     ev: &Sender<BackendEvent>,
 ) -> Result<(), String> {
     let vocab = model.vocab();
-    let prompt = format_prompt(model, messages, &p.thinking)?;
+    let shown = with_images(messages, mtmd.is_some());
+    let prompt = format_prompt(model, &shown, &p.thinking)?;
     // A marker that is one special token stops at that token (control tokens
     // are not shown as text, so the text check alone would miss them).
     let stop_tokens = marker_tokens(model, &prompt.turn_end);
@@ -1045,12 +1386,14 @@ fn generate(
             .trim_end()
             .ends_with(prompt.think_start.as_str());
     let mut turn_end = TurnEnd::new(prompt.turn_end);
-    let mut tokens = vocab.tokenize(prompt.text.as_bytes(), true, true);
+    let input = tokenize_prompt(model, mtmd.as_deref(), &prompt.text, messages)?;
+    let mut tokens = input.units;
     let _ = ev.send(BackendEvent::PromptTokens {
         gen_id,
-        tokens: tokens.len() as u64,
+        tokens: cells(&tokens) as u64,
+        media: input.media_cells as u64,
     });
-    if tokens.is_empty() {
+    if !matches!(tokens.last(), Some(Unit::Tok(_))) {
         return Err("the prompt is empty".into());
     }
     let prompt_len = tokens.len();
@@ -1063,10 +1406,10 @@ fn generate(
         },
     };
     if let Some(r) = &resume {
-        tokens.extend_from_slice(&r.tokens);
+        tokens.extend(r.tokens.iter().map(|&t| Unit::Tok(t)));
     }
     let n_ctx = ctx.n_ctx() as usize;
-    if tokens.len() + 8 > n_ctx {
+    if cells(&tokens) + 8 > n_ctx {
         return Err(match &resume {
             Some(r) => format!(
                 "the reply alone ({} tokens) nearly fills the context window ({n_ctx} tokens) — \
@@ -1076,7 +1419,7 @@ fn generate(
             None => format!(
                 "the conversation ({} tokens) does not fit in the context window ({n_ctx} tokens) — \
                  raise Context size (F3) or start a new session",
-                tokens.len()
+                cells(&tokens)
             ),
         });
     }
@@ -1091,7 +1434,7 @@ fn generate(
     let mut keep = common.min(tokens.len() - 1);
     if keep < cached.len()
         && !matches!(
-            ctx.clear_kv_cache_seq(Some(0), Some(keep as u32), None),
+            ctx.clear_kv_cache_seq(Some(0), Some(positions(&cached[..keep]) as u32), None),
             Ok(true)
         )
     {
@@ -1102,29 +1445,76 @@ fn generate(
 
     let n_batch = (ctx.n_batch() as usize).max(1);
     let mut batch = LlamaBatch::new(n_batch, 1);
-    let mut pos = keep;
-    while pos < tokens.len() {
+    // The position of the next token, and the KV cache cells in use (these
+    // differ once a model with M-RoPE has seen an image).
+    let mut n_past = positions(cached);
+    let mut used = cells(cached);
+    let mut i = keep;
+    let fail = |ctx: &mut LlamaContext<'_>,
+                cached: &mut Vec<Unit>,
+                what: &str,
+                e: &dyn std::fmt::Display| {
+        ctx.clear_kv_cache();
+        cached.clear();
+        format!("llama.cpp failed while reading {what}: {e}")
+    };
+    while i < tokens.len() {
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
+        if let Unit::Media {
+            chunk, n_tokens, ..
+        } = &tokens[i]
+        {
+            let (Some(m), Some(c)) = (
+                mtmd.as_deref_mut(),
+                input.chunks.as_ref().and_then(|c| c.get(*chunk)),
+            ) else {
+                return Err("an image is missing from the prompt".into());
+            };
+            // Reading an image can take a while: say so.
+            let _ = ev.send(BackendEvent::Usage {
+                gen_id,
+                used: used as u64,
+                size: n_ctx as u64,
+            });
+            match c.eval_single(m, ctx, n_past, 0, n_batch as i32, false) {
+                Ok(np) => {
+                    debug_assert_eq!(np, n_past + tokens[i].positions());
+                    n_past = np;
+                }
+                Err(e) => return Err(fail(ctx, cached, "an image", &e)),
+            }
+            used += n_tokens;
+            cached.push(tokens[i].clone());
+            i += 1;
+            continue;
+        }
         batch.clear();
-        let end = (pos + n_batch).min(tokens.len());
-        for (i, &tok) in tokens.iter().enumerate().take(end).skip(pos) {
+        let mut end = i;
+        while end < tokens.len() && end - i < n_batch {
+            let Unit::Tok(tok) = tokens[end] else { break };
             batch
-                .add(tok, i as i32, &[0], i == tokens.len() - 1)
+                .add(
+                    tok,
+                    n_past + (end - i) as i32,
+                    &[0],
+                    end == tokens.len() - 1,
+                )
                 .map_err(|e| e.to_string())?;
+            end += 1;
         }
         if let Err(e) = ctx.decode(&mut batch) {
-            ctx.clear_kv_cache();
-            cached.clear();
-            return Err(format!("llama.cpp failed while reading the prompt: {e}"));
+            return Err(fail(ctx, cached, "the prompt", &e));
         }
-        cached.extend_from_slice(&tokens[pos..end]);
-        pos = end;
+        cached.extend_from_slice(&tokens[i..end]);
+        n_past += (end - i) as i32;
+        used += end - i;
+        i = end;
     }
     let _ = ev.send(BackendEvent::Usage {
         gen_id,
-        used: tokens.len() as u64,
+        used: used as u64,
         size: n_ctx as u64,
     });
 
@@ -1152,7 +1542,7 @@ fn generate(
     if !has_grammar {
         // Lets the repeat penalty see the conversation. Not with a grammar:
         // the prompt must not be fed to it.
-        sampler.accept_many(&tokens);
+        sampler.accept_many(&text_tokens(&tokens));
     }
     let mut reply = String::new();
     let max_new = if p.max_tokens < 0 {
@@ -1174,13 +1564,13 @@ fn generate(
         if cancel.load(Ordering::Relaxed) {
             return Ok(());
         }
-        if cached.len() >= n_ctx {
+        if used >= n_ctx {
             // Kept to be carried on, unless it's in the middle of a tool
             // call (its grammar can't be picked up again).
             let in_call = vis.in_call
                 || (has_grammar && opts.trigger.as_deref().is_some_and(|t| reply.contains(t)));
             if !in_call {
-                let tokens = cached[prompt_len.min(cached.len())..].to_vec();
+                let tokens = text_tokens(&cached[prompt_len.min(cached.len())..]);
                 let reply_tokens = tokens.len() as u64;
                 *saved = Some(Resume {
                     gen_id,
@@ -1252,14 +1642,16 @@ fn generate(
         }
         batch.clear();
         batch
-            .add(token, cached.len() as i32, &[0], true)
+            .add(token, n_past, &[0], true)
             .map_err(|e| e.to_string())?;
         if let Err(e) = ctx.decode(&mut batch) {
             ctx.clear_kv_cache();
             cached.clear();
             return Err(format!("llama.cpp failed while generating: {e}"));
         }
-        cached.push(token);
+        cached.push(Unit::Tok(token));
+        n_past += 1;
+        used += 1;
         logits_idx = 0;
         produced += 1;
     }
@@ -1394,6 +1786,7 @@ mod tests {
         let msgs = [ChatMsg {
             role: "user",
             content: "what is in this folder?".into(),
+            images: Vec::new(),
         }];
         let p = format_prompt(&model, &msgs, "").unwrap();
         assert!(
@@ -1444,6 +1837,7 @@ mod tests {
         let msgs = [ChatMsg {
             role: "user",
             content: "hi".into(),
+            images: Vec::new(),
         }];
         for (setting, expect) in [
             ("", "set to high."),
@@ -1475,10 +1869,12 @@ mod tests {
             ChatMsg {
                 role: "system",
                 content: "Be brief.".into(),
+                images: Vec::new(),
             },
             ChatMsg {
                 role: "user",
                 content: "hello, can you tell me your name?".into(),
+                images: Vec::new(),
             },
         ];
         let p = format_prompt(&model, &msgs, "").unwrap();
@@ -1562,6 +1958,7 @@ mod tests {
         let msgs = vec![ChatMsg {
             role: "user",
             content: "what is the capital of France?".into(),
+            images: Vec::new(),
         }];
         engine.generate(1, 9, msgs, params, Arc::new(AtomicBool::new(false)), opts);
         let mut reply = String::new();
@@ -1586,6 +1983,7 @@ mod tests {
         let msgs = vec![ChatMsg {
             role: "user",
             content: "again".into(),
+            images: Vec::new(),
         }];
         let params = ModelParams {
             max_tokens: 60,
@@ -1656,6 +2054,7 @@ mod tests {
         let msgs = vec![ChatMsg {
             role: "user",
             content: "what is the capital of France?".into(),
+            images: Vec::new(),
         }];
         engine.generate(1, 9, msgs, params, Arc::new(AtomicBool::new(false)), opts);
         let mut reply = String::new();
@@ -1724,10 +2123,12 @@ mod tests {
             ChatMsg {
                 role: "system",
                 content: "Be brief.".into(),
+                images: Vec::new(),
             },
             ChatMsg {
                 role: "user",
                 content: "hello world".into(),
+                images: Vec::new(),
             },
         ];
         let collect = |rx: &Receiver<BackendEvent>, id: u64| -> String {
@@ -1758,10 +2159,12 @@ mod tests {
             convo.push(ChatMsg {
                 role: "assistant",
                 content: reply,
+                images: Vec::new(),
             });
             convo.push(ChatMsg {
                 role: "user",
                 content: "and then?".into(),
+                images: Vec::new(),
             });
         }
         // A second model in another slot, loaded alongside the first.
@@ -1855,5 +2258,213 @@ mod tests {
             }
         }
         assert_eq!(out, "héllo €");
+    }
+
+    /// A BMP image of `w`×`h` pixels in one colour.
+    fn bmp(w: u32, h: u32, rgb: [u8; 3]) -> Vec<u8> {
+        let row = (w * 3).div_ceil(4) * 4;
+        let size = 54 + row * h;
+        let mut v = Vec::new();
+        v.extend_from_slice(b"BM");
+        for n in [size, 0, 54, 40] {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        v.extend_from_slice(&(w as i32).to_le_bytes());
+        v.extend_from_slice(&(h as i32).to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&24u16.to_le_bytes());
+        for n in [0u32, row * h, 2835, 2835, 0, 0] {
+            v.extend_from_slice(&n.to_le_bytes());
+        }
+        for _ in 0..h {
+            for x in 0..row {
+                v.push(if x < w * 3 {
+                    rgb[2 - (x % 3) as usize]
+                } else {
+                    0
+                });
+            }
+        }
+        v
+    }
+
+    #[test]
+    fn images_in_the_prompt() {
+        let path = |s: &str| PathBuf::from(s);
+        let msgs = [
+            ChatMsg {
+                role: "user",
+                content: "look <__media__>".into(),
+                images: vec![path("a.png"), path("b.png")],
+            },
+            ChatMsg {
+                role: "user",
+                content: String::new(),
+                images: vec![path("c.png")],
+            },
+        ];
+        let seen = with_images(&msgs, true);
+        assert_eq!(seen[0].content, "<__media__>\n<__media__>\nlook <_media_>");
+        assert_eq!(seen[1].content, "<__media__>");
+        assert!(seen.iter().all(|m| m.images.is_empty()));
+        let unseen = with_images(&msgs, false);
+        assert_eq!(unseen[1].content, UNSEEN_IMAGE);
+        assert!(!unseen[0].content.contains("<__media__>"));
+    }
+
+    #[test]
+    fn finds_the_projector_next_to_the_model() {
+        let dir = std::env::temp_dir().join(format!("ck-proj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let model = dir.join("gemma-3-4b-it-Q4_K_M.gguf");
+        std::fs::write(&model, b"x").unwrap();
+        assert_eq!(find_projector(&model, "").unwrap(), None);
+        for f in [
+            "mmproj-Qwen2.5-VL-7B-f16.gguf",
+            "gemma-3-4b-it-mmproj-f16.gguf",
+            "notes.txt",
+        ] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        assert_eq!(
+            find_projector(&model, "").unwrap(),
+            Some(dir.join("gemma-3-4b-it-mmproj-f16.gguf"))
+        );
+        assert_eq!(find_projector(&model, "none").unwrap(), None);
+        assert_eq!(find_projector(&model, " NONE ").unwrap(), None);
+        let other = dir.join("mmproj-Qwen2.5-VL-7B-f16.gguf");
+        assert_eq!(
+            find_projector(&model, &other.to_string_lossy()).unwrap(),
+            Some(other)
+        );
+        assert!(find_projector(&model, "/no/such/mmproj.gguf").is_err());
+        // A projector isn't loaded as a model's projector itself.
+        assert_eq!(
+            find_projector(&dir.join("gemma-3-4b-it-mmproj-f16.gguf"), "").unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Needs a small model with a vision projector next to it:
+    ///   CHAT_KILLER_TEST_VISION=/path/model.gguf cargo test -- --ignored vision
+    #[test]
+    #[ignore]
+    fn vision_model_sees_images() {
+        use std::time::Duration;
+        let path = PathBuf::from(
+            std::env::var("CHAT_KILLER_TEST_VISION").expect("set CHAT_KILLER_TEST_VISION"),
+        );
+        let dir = std::env::temp_dir().join(format!("ck-vision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let red = dir.join("red.bmp");
+        let blue = dir.join("blue.bmp");
+        let broken = dir.join("broken.png");
+        std::fs::write(&red, bmp(40, 30, [255, 0, 0])).unwrap();
+        std::fs::write(&blue, bmp(24, 24, [0, 0, 255])).unwrap();
+        std::fs::write(&broken, b"not an image").unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let mut engine = Engine::start(tx);
+        let place = Placement {
+            pref: DevicePref::Auto,
+            single_gpu: false,
+        };
+        let params = ModelParams {
+            max_tokens: 12,
+            ctx_size: 2048,
+            seed: 7,
+            ..Default::default()
+        };
+        let load = |engine: &mut Engine, id: u64, p: &ModelParams| -> Vision {
+            engine.load(1, id, path.clone(), p.clone(), place.clone());
+            loop {
+                match rx.recv_timeout(Duration::from_secs(120)).unwrap() {
+                    BackendEvent::Devices(_) => {}
+                    BackendEvent::LoadReady { vision, .. } => return vision,
+                    other => panic!("load failed: {other:?}"),
+                }
+            }
+        };
+        // (reply, prompt tokens, image tokens, error)
+        let run = |engine: &Engine, id: u64, msgs: Vec<ChatMsg>| {
+            let cancel = Arc::new(AtomicBool::new(false));
+            engine.generate(1, id, msgs, params.clone(), cancel, GenOpts::default());
+            let (mut reply, mut tokens, mut media) = (String::new(), 0, 0);
+            loop {
+                match rx.recv_timeout(Duration::from_secs(120)).unwrap() {
+                    BackendEvent::Token { gen_id, text } if gen_id == id => reply.push_str(&text),
+                    BackendEvent::PromptTokens {
+                        gen_id,
+                        tokens: t,
+                        media: m,
+                    } if gen_id == id => (tokens, media) = (t, m),
+                    BackendEvent::GenDone { gen_id, error } if gen_id == id => {
+                        return (reply, tokens, media, error);
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let user = |text: &str, images: Vec<PathBuf>| ChatMsg {
+            role: "user",
+            content: text.into(),
+            images,
+        };
+        let vision = load(&mut engine, 1, &params);
+        assert!(matches!(vision, Vision::Ready(_)), "{vision:?}");
+
+        let mut convo = vec![user("what is this?", vec![red.clone()])];
+        let (reply, tokens, media, error) = run(&engine, 1, convo.clone());
+        assert_eq!(error, None);
+        assert!(media > 0 && tokens > media, "{tokens} {media}");
+        // The next turn reuses the image already in the cache.
+        convo.push(ChatMsg {
+            role: "assistant",
+            content: reply,
+            images: Vec::new(),
+        });
+        convo.push(user("and this one?", vec![blue.clone()]));
+        let (_, tokens2, media2, error) = run(&engine, 2, convo.clone());
+        assert_eq!(error, None);
+        assert!(media2 > media && tokens2 > tokens, "{tokens2} {media2}");
+        // Leaving out the first image: the cache is cut before it.
+        let (_, _, media3, error) = run(&engine, 3, convo[2..].to_vec());
+        assert_eq!(error, None);
+        assert_eq!(media3, media2 - media);
+        // Several images in one message, and the same image twice.
+        let (_, _, media4, error) = run(
+            &engine,
+            4,
+            vec![user(
+                "compare",
+                vec![red.clone(), blue.clone(), red.clone()],
+            )],
+        );
+        assert_eq!(error, None);
+        assert_eq!(media4, media2 + media);
+        // A file that isn't an image.
+        let (_, _, _, error) = run(&engine, 5, vec![user("?", vec![broken.clone()])]);
+        let error = error.unwrap();
+        assert!(
+            error.contains("cannot read the image broken.png: it isn't"),
+            "{error}"
+        );
+        // ...and the model carries on after it.
+        let (_, _, _, error) = run(&engine, 6, vec![user("hi", vec![blue.clone()])]);
+        assert_eq!(error, None);
+
+        // Without its projector, the model is told an image was left out.
+        let none = ModelParams {
+            mmproj: "none".into(),
+            ..params.clone()
+        };
+        assert_eq!(load(&mut engine, 2, &none), Vision::None);
+        let (_, tokens, media, error) = run(&engine, 7, vec![user("what is this?", vec![red])]);
+        assert_eq!(error, None);
+        assert!(media == 0 && tokens > 10);
+        engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
