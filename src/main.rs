@@ -186,14 +186,19 @@ fn selftest(model: &std::path::Path) -> ExitCode {
         single_gpu: false,
     };
     engine.load(1, 1, model.to_path_buf(), params.clone(), placement);
-    loop {
+    let sees = loop {
         match rx.recv() {
-            Ok(BackendEvent::LoadReady { device, .. }) => {
+            Ok(BackendEvent::LoadReady { device, vision, .. }) => {
                 println!(
                     "[ok] model loaded in {:.1}s, running on {device}",
                     start.elapsed().as_secs_f64()
                 );
-                break;
+                match &vision {
+                    engine::Vision::None => {}
+                    engine::Vision::Ready(name) => println!("[ok] it can see images ({name})"),
+                    engine::Vision::Failed(why) => println!("[!!] it can't see images: {why}"),
+                }
+                break matches!(vision, engine::Vision::Ready(_));
             }
             Ok(BackendEvent::LoadFailed { error, .. }) => {
                 println!("[FAILED] {error}");
@@ -202,11 +207,23 @@ fn selftest(model: &std::path::Path) -> ExitCode {
             Ok(_) => {}
             Err(_) => return ExitCode::FAILURE,
         }
-    }
+    };
+    // A vision model also gets a small picture: a red square.
+    let picture =
+        std::env::temp_dir().join(format!("chat_killer-selftest-{}.bmp", std::process::id()));
+    let images = if sees && std::fs::write(&picture, test_bmp()).is_ok() {
+        vec![picture.clone()]
+    } else {
+        Vec::new()
+    };
     let messages = vec![ChatMsg {
         role: "user",
-        content: "Say hello in one short sentence.".into(),
-        images: Vec::new(),
+        content: if images.is_empty() {
+            "Say hello in one short sentence.".into()
+        } else {
+            "What colour is this picture? Answer in one short sentence.".into()
+        },
+        images,
     }];
     let cancel = Arc::new(AtomicBool::new(false));
     let start = Instant::now();
@@ -231,14 +248,19 @@ fn selftest(model: &std::path::Path) -> ExitCode {
                 print!("{text}");
                 let _ = std::io::Write::flush(&mut io::stdout());
             }
+            Ok(BackendEvent::PromptTokens { media, .. }) if media > 0 => {
+                print!("(the picture took {media} tokens) ");
+            }
             Ok(BackendEvent::GenDone { error: None, .. }) => break,
             Ok(BackendEvent::GenDone { error: Some(e), .. }) => {
+                let _ = std::fs::remove_file(&picture);
                 println!("\n[FAILED] {e}");
                 return ExitCode::FAILURE;
             }
             _ => {}
         }
     }
+    let _ = std::fs::remove_file(&picture);
     let secs = start.elapsed().as_secs_f64();
     println!(
         "\n[ok] {pieces} tokens in {secs:.2}s ({:.1} tok/s)",
@@ -437,4 +459,23 @@ fn run(terminal: &mut Term, app: &mut App) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// A 32×32 red BMP image, for the self-test of vision models.
+fn test_bmp() -> Vec<u8> {
+    let (w, h) = (32u32, 32u32);
+    let size = 54 + w * h * 3;
+    let mut v = b"BM".to_vec();
+    for n in [size, 0, 54, 40, w, h] {
+        v.extend_from_slice(&n.to_le_bytes());
+    }
+    v.extend_from_slice(&1u16.to_le_bytes());
+    v.extend_from_slice(&24u16.to_le_bytes());
+    for n in [0u32, w * h * 3, 2835, 2835, 0, 0] {
+        v.extend_from_slice(&n.to_le_bytes());
+    }
+    for _ in 0..w * h {
+        v.extend_from_slice(&[0, 0, 255]); // blue, green, red
+    }
+    v
 }
