@@ -55,7 +55,7 @@ rm -rf "$STAGE" && mkdir -p "$STAGE/lib"
 
 install -m755 "$REL/chat_killer" "$STAGE/$APP"
 # Core libraries under the names the program links to (e.g. libllama.so.0).
-for lib in libllama libllama-common libggml libggml-base; do
+for lib in libllama libllama-common libggml libggml-base libmtmd; do
   # The newest build of each: after a llama.cpp update the build folder still
   # holds the previous version's files too (e.g. libggml-base.so.1.0.0 next to
   # libggml-base.so.1.2.0), and mixing versions breaks the backends.
@@ -78,7 +78,7 @@ install -m644 "$ROOT/packaging/desktop/$APP.desktop" "$ROOT/packaging/desktop/$A
 for f in "$STAGE/$APP" "$STAGE"/lib/*; do
   readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'
 done | sort -u > "$DIST/$NAME-needs.txt"
-echo "== system libraries needed:"; grep -v -e '^libllama' -e '^libggml' "$DIST/$NAME-needs.txt" | tr '\n' ' '; echo
+echo "== system libraries needed:"; grep -v -e '^libllama' -e '^libggml' -e '^libmtmd' "$DIST/$NAME-needs.txt" | tr '\n' ' '; echo
 
 # Every bundled library must load with the bundled core libraries (catches a
 # mix of llama.cpp versions). Only possible for the build machine's own
@@ -89,7 +89,7 @@ import ctypes, os, sys
 lib = sys.argv[1]
 bad = []
 for name in ["libggml-base.so.1", "libggml.so.1", "libllama.so.1", "libllama-common.so.1"] + sorted(
-        f for f in os.listdir(lib) if f.startswith("libggml-cpu-")):
+        f for f in os.listdir(lib) if f.startswith(("libmtmd", "libggml-cpu-"))):
     try:
         ctypes.CDLL(os.path.join(lib, name), mode=ctypes.RTLD_GLOBAL if not name.startswith("libggml-cpu") else ctypes.RTLD_LOCAL)
     except OSError as e:
