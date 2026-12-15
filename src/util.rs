@@ -467,6 +467,19 @@ pub fn parse_dropped_gguf(input: &str) -> Option<Vec<PathBuf>> {
 /// If the pasted/dropped text consists only of paths to existing files or
 /// folders, return them.
 #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+/// Dropped or pasted image files (by their extension).
+pub fn parse_dropped_images(input: &str) -> Option<Vec<PathBuf>> {
+    parse_dropped(input, |p| p.is_file() && is_image_name(p))
+}
+
+pub fn is_image_name(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["png", "jpg", "jpeg", "gif", "bmp", "webp"]
+            .iter()
+            .any(|x| e.eq_ignore_ascii_case(x))
+    })
+}
+
 pub fn parse_dropped_paths(input: &str) -> Option<Vec<PathBuf>> {
     parse_dropped(input, |p| p.exists())
 }

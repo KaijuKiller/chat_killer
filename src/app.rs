@@ -8,7 +8,7 @@ use crate::form::{self, Form, FormAction};
 use crate::select::{LineMeta, Pos, Selection};
 #[cfg(feature = "agent")]
 use crate::session::AgentSettings;
-use crate::session::{Message, Role, Session, SessionStore, sanitize_name};
+use crate::session::{ImageRef, Message, Role, Session, SessionStore, sanitize_name};
 use crate::util::{self, now_secs};
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -325,6 +325,8 @@ pub struct App {
     /// Each agent chat's sources (for the panel), read when first needed.
     #[cfg(feature = "agent")]
     pub sources_cache: HashMap<String, Vec<crate::sources::Source>>,
+    /// Images waiting to go with the next message, by chat id.
+    pub attachments: HashMap<String, Vec<ImageRef>>,
     #[cfg_attr(not(feature = "agent"), allow(dead_code))]
     agent_tx: mpsc::Sender<AgentResult>,
     agent_rx: Receiver<AgentResult>,
@@ -364,6 +366,8 @@ pub struct App {
 }
 
 const HISTORY_MAX: usize = 500;
+/// Largest image file that can be attached.
+const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 
 impl App {
     pub fn new(paths: Paths) -> Self {
@@ -423,6 +427,7 @@ impl App {
             agent_wait: None,
             #[cfg(feature = "agent")]
             sources_cache: HashMap::new(),
+            attachments: HashMap::new(),
             agent_tx,
             agent_rx,
             deps_job: None,
@@ -771,6 +776,10 @@ impl App {
         if let Some(paths) = util::parse_dropped_gguf(text) {
             self.open_gguf(paths);
             return;
+        }
+        if let Some(paths) = util::parse_dropped_images(text) {
+            self.focus = Focus::Input;
+            return self.attach_images(paths);
         }
         self.focus = Focus::Input;
         self.input.insert_str(text, true);
@@ -1768,6 +1777,12 @@ impl App {
     fn submit(&mut self) {
         let text = self.input.text();
         if text.trim().is_empty() {
+            // Images alone can be sent.
+            if self.attachments.contains_key(&self.cur().id) {
+                self.input.clear();
+                self.scroll = 0;
+                self.send_message(String::new());
+            }
             return;
         }
         self.input.clear();
@@ -1787,6 +1802,11 @@ impl App {
             && let Some(paths) = util::parse_dropped_gguf(&text)
         {
             return self.open_gguf(paths);
+        }
+        if !util::is_command_line(&text)
+            && let Some(paths) = util::parse_dropped_images(&text)
+        {
+            return self.attach_images(paths);
         }
         if !util::is_command_line(&text) && util::looks_like_gguf_path(&text) {
             self.error(format!("file not found: {}", text.trim()));
@@ -1837,9 +1857,171 @@ impl App {
             return;
         }
         let idx = self.current;
-        let nick = self.cfg.server.nick.clone();
-        self.sessions[idx].push(Message::new(Role::User, util::sanitize(&text), Some(nick)));
+        let msg = self.user_message(idx, &text);
+        self.sessions[idx].push(msg);
         self.start_turn(idx, slot.source, VecDeque::new());
+    }
+
+    /// The user's message for chat `idx`, with the images waiting there.
+    fn user_message(&mut self, idx: usize, text: &str) -> Message {
+        let nick = self.cfg.server.nick.clone();
+        let mut msg = Message::new(Role::User, util::sanitize(text), Some(nick));
+        msg.images = self
+            .attachments
+            .remove(&self.sessions[idx].id)
+            .unwrap_or_default();
+        msg
+    }
+
+    /// Attach image files to the next message in this chat: each is copied
+    /// into the chat's image folder.
+    fn attach_images(&mut self, paths: Vec<PathBuf>) {
+        let idx = self.current;
+        let mut added = Vec::new();
+        for path in paths {
+            let img = match self.store_image(idx, &path) {
+                Ok(img) => img,
+                Err(e) => {
+                    self.error(format!("cannot attach it: {e}"));
+                    continue;
+                }
+            };
+            let list = self
+                .attachments
+                .entry(self.sessions[idx].id.clone())
+                .or_default();
+            if !list.contains(&img) {
+                added.push(img.label());
+                list.push(img);
+            }
+        }
+        if added.is_empty() {
+            return;
+        }
+        let mut note = format!(
+            "attached {} — {} with your next message (/image clear drops {})",
+            added.join(" "),
+            if added.len() == 1 {
+                "it goes"
+            } else {
+                "they go"
+            },
+            if added.len() == 1 { "it" } else { "them" }
+        );
+        if let Some(why) = self.cant_see_images(idx) {
+            note.push_str(&format!(". Note: {why}"));
+        }
+        self.notice(note);
+    }
+
+    /// Whether a loaded model is known to see images.
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    fn sees_images(&self, m: &ModelSource) -> bool {
+        matches!(
+            self.backend.slot(m).map(|sl| &sl.state),
+            Some(SlotState::Ready {
+                vision: Vision::Ready(_),
+                ..
+            })
+        )
+    }
+
+    /// Keep a copy of an image file in chat `idx`'s image folder.
+    fn store_image(&self, idx: usize, path: &std::path::Path) -> Result<ImageRef, String> {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        if size > MAX_IMAGE_BYTES {
+            return Err(format!(
+                "{name} is too big ({}; the limit is {})",
+                util::human_bytes(size),
+                util::human_bytes(MAX_IMAGE_BYTES)
+            ));
+        }
+        let data =
+            std::fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if let Some(why) = util::image_problem(&data) {
+            return Err(format!("{name}: {why}"));
+        }
+        let ext = util::image_kind(&data).unwrap_or("img");
+        let file = format!("{}.{ext}", util::content_hash(&data));
+        let dir = self.images_dir(&self.sessions[idx].id);
+        let stored = dir.join(&file);
+        if !stored.exists() {
+            std::fs::create_dir_all(&dir)
+                .and_then(|_| crate::config::write_atomic(&stored, &data))
+                .map_err(|e| format!("cannot keep a copy of {name}: {e}"))?;
+        }
+        Ok(ImageRef {
+            file,
+            name,
+            bytes: data.len() as u64,
+        })
+    }
+
+    /// Why the model(s) answering in chat `idx` can't see images, if one
+    /// can't (as far as is known).
+    fn cant_see_images(&self, idx: usize) -> Option<String> {
+        let s = &self.sessions[idx];
+        let speakers: Vec<ModelSource> = if s.is_party() {
+            s.members.clone()
+        } else {
+            self.backend
+                .slots
+                .iter()
+                .map(|sl| sl.source.clone())
+                .collect()
+        };
+        let blind: Vec<String> = speakers
+            .iter()
+            .filter(|m| matches!(m, ModelSource::Gguf(_)))
+            .filter(|m| {
+                matches!(
+                    self.backend.slot(m).map(|sl| &sl.state),
+                    Some(SlotState::Ready {
+                        vision: Vision::None | Vision::Failed(_),
+                        ..
+                    })
+                )
+            })
+            .map(|m| self.cfg.display_name(m))
+            .collect();
+        (!blind.is_empty()).then(|| {
+            format!(
+                "{} can't see images — it needs its vision projector (an mmproj .gguf file) \
+                 next to it, or chosen as Vision projector in F3",
+                blind.join(", ")
+            )
+        })
+    }
+
+    /// /image: attach images, list those waiting, or drop them.
+    fn image_command(&mut self, arg: &str) {
+        let id = self.cur().id.clone();
+        match arg {
+            "" => match self.attachments.get(&id) {
+                Some(list) => {
+                    let names: Vec<String> = list.iter().map(ImageRef::label).collect();
+                    self.notice(format!("waiting to go with your next message: {}", names.join(" ")));
+                }
+                None => self.notice(
+                    "usage: /image <file>… — attach images to your next message (or drop them here); /image clear drops them",
+                ),
+            },
+            "clear" | "none" => {
+                if self.attachments.remove(&id).is_some() {
+                    self.notice("the attached images won't be sent");
+                } else {
+                    self.set_flash("no images are attached");
+                }
+            }
+            _ => match util::parse_dropped_paths(arg) {
+                Some(paths) => self.attach_images(paths),
+                None => self.error(format!("file not found: {arg}")),
+            },
+        }
     }
 
     /// Start one model's reply in session `idx`. `remaining` are the turns
@@ -1909,6 +2091,7 @@ impl App {
                     &params,
                     _ag,
                     use_summary,
+                    self.sees_images(speaker),
                 )
             }
             #[cfg(not(feature = "agent"))]
@@ -2626,8 +2809,8 @@ impl App {
                     return;
                 }
             };
-        let nick = self.cfg.server.nick.clone();
-        self.sessions[idx].push(Message::new(Role::User, util::sanitize(&text), Some(nick)));
+        let msg = self.user_message(idx, &text);
+        self.sessions[idx].push(msg);
         let turns = party_turns(&self.sessions[idx], target);
         self.queue_party_turns(idx, turns);
     }
@@ -3266,7 +3449,35 @@ impl App {
                 }
             }
         }
+        // view_image: the image itself goes into the result.
+        let mut images = Vec::new();
+        let content = match content.strip_prefix(crate::agent::IMAGE_MARK) {
+            Some(rest) => {
+                let (path, text) = rest.split_once('\n').unwrap_or((rest, ""));
+                if !self.sees_images(&w.speaker) {
+                    format!(
+                        "error: you can't see images here ({} was loaded without a vision projector)",
+                        self.cfg.display_name(&w.speaker)
+                    )
+                } else {
+                    match self.store_image(si, std::path::Path::new(path)) {
+                        Ok(img) => {
+                            images.push(img);
+                            text.to_string()
+                        }
+                        Err(e) => format!("error: {e}"),
+                    }
+                }
+            }
+            None => content,
+        };
         self.agent_push_tool(si, &w.tool, content);
+        if !images.is_empty()
+            && let Some(m) = self.sessions[si].messages.last_mut()
+        {
+            m.images = images;
+            self.save_session_idx(si);
+        }
         self.agent_continue(si, w.step, w.speaker);
     }
 
@@ -3728,6 +3939,7 @@ impl App {
         };
         let s = self.sessions.remove(i);
         let _ = std::fs::remove_dir_all(self.images_dir(&s.id));
+        self.attachments.remove(&s.id);
         #[cfg(feature = "agent")]
         {
             let _ = std::fs::remove_dir_all(self.backup_dir(&s.id));
@@ -3910,6 +4122,7 @@ impl App {
             "compact" => self.compact_command(),
             "summary" => self.summary_command(arg),
             "export" | "log" => self.export_log(),
+            "image" | "img" | "attach" => self.image_command(arg),
             "copy" | "yank" => match arg {
                 "" | "last" => self.copy_last_reply(),
                 "all" => {
@@ -4203,9 +4416,16 @@ pub fn build_agent_context(
     p: &ModelParams,
     ag: &AgentSettings,
     use_summary: bool,
+    vision: bool,
 ) -> Vec<ChatMsg> {
-    let system =
-        crate::agent::system_prompt(name, &ag.workspace, &p.system_prompt, ag.mode, ag.sandbox);
+    let system = crate::agent::system_prompt(
+        name,
+        &ag.workspace,
+        &p.system_prompt,
+        ag.mode,
+        ag.sandbox,
+        vision,
+    );
     assemble_context(s, p, system, use_summary, |m| match m.role {
         Role::User => Some(("user", m.content.clone())),
         Role::Assistant => Some(("assistant", m.content.clone())),
@@ -4483,7 +4703,8 @@ pub fn summary_request(s: &Session, plan: CompactPlan, user_nick: &str) -> Vec<C
         ));
     }
     for m in &s.messages[plan.from..plan.to] {
-        if !is_chat_role(m.role) || m.content.trim().is_empty() {
+        let text = m.text_with_images();
+        if !is_chat_role(m.role) || text.trim().is_empty() {
             continue;
         }
         let who = match m.role {
@@ -4493,7 +4714,7 @@ pub fn summary_request(s: &Session, plan: CompactPlan, user_nick: &str) -> Vec<C
         };
         transcript.push_str(&format!(
             "[{who}]\n{}\n\n",
-            util::truncate_chars(m.content.trim(), SUMMARY_MSG_CHARS)
+            util::truncate_chars(text.trim(), SUMMARY_MSG_CHARS)
         ));
     }
     vec![
@@ -5830,7 +6051,7 @@ mod tests {
             ..Default::default()
         };
         let ag = s.agent.clone().unwrap();
-        let ctx = build_agent_context(&s, "Rosie", &p, &ag, true);
+        let ctx = build_agent_context(&s, "Rosie", &p, &ag, true, false);
         let roles: Vec<_> = ctx.iter().map(|m| m.role).collect();
         assert_eq!(roles, vec!["system", "user", "assistant", "user"]);
         assert!(ctx[0].content.contains("<tools>") && ctx[0].content.contains("\"read_file\""));
@@ -6737,6 +6958,183 @@ mod tests {
         );
         app.run_command("deps clear npm");
         assert!(last(&app).contains("removed the advisories of 1 ecosystem"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "agent")]
+    #[test]
+    fn view_image_results_carry_the_image() {
+        let root = std::env::temp_dir().join(format!("ck-app-view-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config: root.join("config.json"),
+            sessions: root.join("sessions"),
+            logs: root.join("logs"),
+            engine_log: root.join("engine.log"),
+            ollama_log: root.join("ollama.log"),
+            root: root.clone(),
+        };
+        std::fs::create_dir_all(&paths.sessions).unwrap();
+        let shot = root.join("shot.png");
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(80, 1);
+        std::fs::write(&shot, &png).unwrap();
+        let mut app = App::new(paths);
+        let si = app.current;
+        let src = ModelSource::Gguf(PathBuf::from("/models/vl.gguf"));
+        let result = |app: &mut App, ticket: u64| {
+            app.agent_wait = Some(AgentWait {
+                session_id: app.sessions[si].id.clone(),
+                step: 1,
+                tool: crate::agent::VIEW_IMAGE.into(),
+                approving: false,
+                speaker: src.clone(),
+                ticket,
+                cancel: None,
+                ask: None,
+            });
+            app.on_agent_result(AgentResult {
+                ticket,
+                result: Ok(format!(
+                    "{}{}\nshot.png (80 B) — the image is attached.",
+                    crate::agent::IMAGE_MARK,
+                    shot.display()
+                )),
+                undo: None,
+            });
+            app.sessions[si]
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::Tool)
+                .cloned()
+                .unwrap()
+        };
+        // A model without vision is told it can't see it.
+        let m = result(&mut app, 1);
+        assert!(
+            m.content.starts_with("error: you can't see images"),
+            "{}",
+            m.content
+        );
+        assert!(m.images.is_empty());
+        // One that sees images gets it.
+        app.backend
+            .slots
+            .push(crate::backend::Slot::demo(1, src.clone(), "CPU"));
+        if let SlotState::Ready { vision, .. } = &mut app.backend.slots[0].state {
+            *vision = Vision::Ready("mmproj.gguf".into());
+        }
+        let m = result(&mut app, 2);
+        assert_eq!(m.content, "shot.png (80 B) — the image is attached.");
+        assert_eq!(m.images.len(), 1);
+        assert_eq!(m.images[0].name, "shot.png");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn attaching_images() {
+        let root = std::env::temp_dir().join(format!("ck-app-images-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config: root.join("config.json"),
+            sessions: root.join("sessions"),
+            logs: root.join("logs"),
+            engine_log: root.join("engine.log"),
+            ollama_log: root.join("ollama.log"),
+            root: root.clone(),
+        };
+        std::fs::create_dir_all(&paths.sessions).unwrap();
+        let files = root.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let cat = files.join("my cat.bmp");
+        let mut bmp = b"BM".to_vec();
+        bmp.resize(64, 7);
+        std::fs::write(&cat, &bmp).unwrap();
+        let webp = files.join("pic.webp");
+        std::fs::write(&webp, b"RIFF\0\0\0\0WEBPVP8 xxxxxxxx").unwrap();
+
+        let mut app = App::new(paths);
+        let si = app.current;
+        let id = app.sessions[si].id.clone();
+        let last = |app: &App| app.sessions[si].messages.last().unwrap().content.clone();
+
+        // A dropped (pasted) image path is attached, once.
+        app.on_paste(&format!("'{}'", cat.display()));
+        assert_eq!(app.attachments[&id].len(), 1);
+        assert!(last(&app).starts_with("attached [image: my cat.bmp · 64 B]"));
+        app.on_paste(&format!("'{}'", cat.display()));
+        assert_eq!(app.attachments[&id].len(), 1);
+        let stored = app.images_dir(&id).join(&app.attachments[&id][0].file);
+        assert_eq!(std::fs::read(&stored).unwrap(), bmp);
+        assert!(app.input.is_empty());
+
+        // The input line shows them.
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+        let mut screen = |app: &mut App| {
+            term.draw(|f| crate::ui::draw(f, app)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..30u16)
+                .map(|y| {
+                    (0..100u16)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<String>>()
+                .join("\n")
+        };
+        assert!(screen(&mut app).contains("+1 image]"));
+
+        // Only images.
+        app.run_command(&format!("image {}", webp.display()));
+        assert!(last(&app).contains("WebP images aren't supported"));
+        app.run_command(&format!("image {}", root.join("config.json").display()));
+        assert!(last(&app).contains("file not found") || last(&app).contains("isn't a PNG"));
+        assert_eq!(app.attachments[&id].len(), 1);
+
+        // Sending with no model loaded keeps them waiting; /image clear drops them.
+        app.submit();
+        assert!(last(&app).contains("no model loaded"));
+        assert_eq!(app.attachments[&id].len(), 1);
+        app.run_command("image");
+        assert!(last(&app).contains("waiting to go with your next message: [image: my cat.bmp"));
+        app.run_command("image clear");
+        assert!(!app.attachments.contains_key(&id));
+
+        // A message with an image (and one with only an image) reaches the
+        // model with its stored file, and the chat shows it.
+        let img = app.store_image(si, &cat).unwrap();
+        let mut m = Message::new(Role::User, "what is this?", Some("john".into()));
+        m.images = vec![img.clone()];
+        app.sessions[si].push(m);
+        app.sessions[si].push(Message::new(Role::Assistant, "a cat", Some("bot".into())));
+        let mut only = Message::new(Role::User, "", Some("john".into()));
+        only.images = vec![img.clone()];
+        app.sessions[si].push(only);
+        let src = ModelSource::Gguf(PathBuf::from("/models/vl.gguf"));
+        let (ctx, _) = app.turn_context(si, &src);
+        let users: Vec<&ChatMsg> = ctx.iter().filter(|m| m.role == "user").collect();
+        assert_eq!(users.len(), 2);
+        assert_eq!(users[0].images, vec![stored.clone()]);
+        assert_eq!(users[1].images, vec![stored.clone()]);
+        assert_eq!(users[1].content, "");
+        assert!(screen(&mut app).contains("[image: my cat.bmp · 64 B]"));
+        assert!(
+            app.sessions[si]
+                .to_log("john")
+                .contains("<john> [image: my cat.bmp · 64 B]")
+        );
+        // Images count towards the context budget.
+        let p = app.cfg.params_for(&src);
+        assert_eq!(p.image_cost(), crate::config::DEFAULT_IMAGE_TOKENS);
+        assert!(app.cfg.note_image_tokens(&src, 300));
+        assert_eq!(app.cfg.params_for(&src).image_cost(), 300);
+
+        // Deleting the chat deletes its images.
+        let dir = app.images_dir(&id);
+        assert!(dir.is_dir());
+        app.delete_session(&id);
+        assert!(!dir.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

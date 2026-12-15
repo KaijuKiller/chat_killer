@@ -1542,7 +1542,7 @@ fn generate(
     if !has_grammar {
         // Lets the repeat penalty see the conversation. Not with a grammar:
         // the prompt must not be fed to it.
-        sampler.accept_many(&text_tokens(&tokens));
+        sampler.accept_many(text_tokens(&tokens));
     }
     let mut reply = String::new();
     let max_new = if p.max_tokens < 0 {

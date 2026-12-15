@@ -170,6 +170,19 @@ impl ImageRef {
 }
 
 impl Message {
+    /// The text with a line naming each attached image first (for showing
+    /// and exporting the chat, and in summaries).
+    pub fn text_with_images(&self) -> String {
+        if self.images.is_empty() {
+            return self.content.clone();
+        }
+        let mut lines: Vec<String> = self.images.iter().map(ImageRef::label).collect();
+        if !self.content.is_empty() {
+            lines.push(self.content.clone());
+        }
+        lines.join("\n")
+    }
+
     pub fn new(role: Role, content: impl Into<String>, nick: Option<String>) -> Self {
         Self {
             role,
@@ -318,12 +331,13 @@ impl Session {
                 Role::Tool => format!("{ts} -*- {}: ", m.nick.as_deref().unwrap_or("tool")),
             };
             let indent = " ".repeat(prefix.chars().count());
-            for (i, line) in m.content.lines().enumerate() {
+            let text = m.text_with_images();
+            for (i, line) in text.lines().enumerate() {
                 out.push_str(if i == 0 { &prefix } else { &indent });
                 out.push_str(line);
                 out.push('\n');
             }
-            if m.content.is_empty() {
+            if text.is_empty() {
                 out.push_str(&prefix);
                 out.push('\n');
             }

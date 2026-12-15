@@ -725,7 +725,21 @@ impl Backend {
             ModelSource::Ollama(name) => {
                 let messages: Vec<Value> = msgs
                     .iter()
-                    .map(|m| json!({"role": m.role, "content": m.content}))
+                    .map(|m| {
+                        let mut v = json!({"role": m.role, "content": m.content});
+                        // Ollama takes images as base64, with models that see them.
+                        let images: Vec<String> = m
+                            .images
+                            .iter()
+                            .filter_map(|f| std::fs::read(f).ok())
+                            .filter(|d| crate::util::image_kind(d).is_some())
+                            .map(|d| crate::util::base64(&d))
+                            .collect();
+                        if !images.is_empty() {
+                            v["images"] = json!(images);
+                        }
+                        v
+                    })
                     .collect();
                 let mut options = ollama_options(p);
                 // Ollama can't take our grammar, but it can stop at a tool call's end.
