@@ -60,7 +60,7 @@ jobs:
         run: cargo test --release -p chat_killer_launcher
 
   msrv:
-    name: Minimum Rust version (1.88)
+    name: Minimum Rust version (1.90)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -72,10 +72,10 @@ jobs:
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
           sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends cmake clang libclang-dev
 
-      - name: Rust 1.88
+      - name: Rust 1.90
         run: |
-          rustup toolchain install 1.88.0 --profile minimal
-          rustup default 1.88.0
+          rustup toolchain install 1.90.0 --profile minimal
+          rustup default 1.90.0
 
       - uses: Swatinem/rust-cache@v2
 

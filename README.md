@@ -192,7 +192,7 @@ recent architectures such as Inkling 2 and Qwen 4. The updated bindings live in 
 records the llama.cpp revision, and `chat_killer --version` prints it.
 
 You need:
-- Rust 1.88+ (edition 2024)
+- Rust 1.90+ (edition 2024)
 - CMake, a C/C++ compiler, and Clang/libclang (used to build llama.cpp)
 
 ```bash
