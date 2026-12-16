@@ -2040,9 +2040,14 @@ impl App {
     /// the reply waiting to be carried on there, if any.
     fn turn_params(&self, idx: usize, speaker: &ModelSource) -> ModelParams {
         let mut p = self.cfg.params_for(speaker);
+        let (ctx, _) = context_budget(&p);
         if let Some(r) = self.resume_for(idx, speaker) {
-            let (ctx, _) = context_budget(&p);
             p.reply_room = p.reply_room.max(r.tokens + ctx / 4);
+        } else if self.summarising() {
+            // The chat may fill "Summarise at" of the window before it is
+            // summarised; the reply gets the rest (and is carried on if it
+            // needs more).
+            p.room_cap = summarise_room_cap(ctx, self.cfg.server.summarise_at);
         }
         p
     }
@@ -2256,11 +2261,13 @@ impl App {
             .chat(speaker, msgs, &params, &self.cfg.server, GenOpts::default())
             .inspect_err(|e| self.error(format!("couldn't summarise the older messages: {e}")))?;
         let who = self.cfg.display_name(speaker);
-        self.sessions[idx].push(Message::new(
-            Role::Notice,
-            format!("the chat is getting too big for the context window — {who} is summarising {n} older messages first (Esc stops)"),
-            None,
-        ));
+        let full = plan.full_pct;
+        let text = if then_reply {
+            format!("the chat takes up {full}% of the context window — {who} is summarising {n} older messages first (Esc stops)")
+        } else {
+            format!("{who} is summarising {n} older messages (the chat takes up {full}% of the context window; Esc stops)")
+        };
+        self.sessions[idx].push(Message::new(Role::Notice, text, None));
         self.generation = Some(Generation {
             id,
             session_id: self.sessions[idx].id.clone(),
@@ -4449,8 +4456,17 @@ fn context_budget(p: &ModelParams) -> (usize, usize) {
     };
     // More for models that write long replies, or to continue a reply that
     // filled the window; the chat keeps at least a little room.
-    let reserve = base.max(p.reply_room.min(ctx.saturating_sub(512)));
+    let mut reserve = base.max(p.reply_room.min(ctx.saturating_sub(512)));
+    if p.room_cap > 0 {
+        reserve = reserve.min(p.room_cap);
+    }
     (ctx, reserve)
+}
+
+/// The most room kept for the reply when chats are summarised at `at_pct`
+/// percent of the window: the rest of the window, and at least 256 tokens.
+fn summarise_room_cap(ctx: usize, at_pct: u64) -> usize {
+    (ctx * 100usize.saturating_sub(at_pct as usize) / 100).max(256)
 }
 
 /// Token estimate for a message: its bytes divided by the model's bytes per
@@ -4589,6 +4605,8 @@ fn assemble_context(
 pub struct CompactPlan {
     pub from: usize,
     pub to: usize,
+    /// How much of the context window the chat takes up, in percent.
+    pub full_pct: usize,
 }
 
 /// Share of the room kept as recent messages, word for word.
@@ -4611,7 +4629,13 @@ pub fn plan_compaction(
 ) -> Option<CompactPlan> {
     let (ctx, reserve) = context_budget(p);
     let ratio = p.token_ratio();
-    let room = ctx.saturating_sub(reserve).saturating_sub(system_cost);
+    // The chat (system prompt included) may fill `at_pct` of the window, as
+    // long as the room for the reply is left too.
+    let limit = ctx * at_pct as usize / 100;
+    let room = ctx
+        .saturating_sub(reserve)
+        .min(limit)
+        .saturating_sub(system_cost);
     let (from, summary) = summary_part(s, true);
     let msgs: Vec<(usize, usize)> = (from..s.messages.len())
         .filter(|&i| is_chat_role(s.messages[i].role) && !s.messages[i].content.trim().is_empty())
@@ -4619,7 +4643,7 @@ pub fn plan_compaction(
         .collect();
     let used = summary.as_deref().map_or(0, |t| est_tokens(t, ratio))
         + msgs.iter().map(|m| m.1).sum::<usize>();
-    if !force && used * 100 <= room * at_pct as usize {
+    if !force && used <= room {
         return None;
     }
     // Keep the newest messages as they are, at least the newest one.
@@ -4666,7 +4690,11 @@ pub fn plan_compaction(
     } else {
         msgs.get(first_kept).map_or(s.messages.len(), |m| m.0)
     };
-    Some(CompactPlan { from, to })
+    Some(CompactPlan {
+        from,
+        to,
+        full_pct: (system_cost + used) * 100 / ctx.max(1),
+    })
 }
 
 /// The same plan with about half the messages (None when too few are left).
@@ -4682,8 +4710,8 @@ fn smaller_plan(s: &Session, plan: CompactPlan) -> Option<CompactPlan> {
         k -= 1;
     }
     Some(CompactPlan {
-        from: plan.from,
         to: chat[k],
+        ..plan
     })
 }
 
@@ -6255,6 +6283,7 @@ mod tests {
             CompactPlan {
                 from: 4,
                 to: s.messages.len(),
+                full_pct: 90,
             },
             "john",
         );
@@ -6289,7 +6318,11 @@ mod tests {
         let si = app.current;
         let long = long_chat(20);
         app.sessions[si].messages = long.messages;
-        let plan = CompactPlan { from: 0, to: 30 };
+        let plan = CompactPlan {
+            from: 0,
+            to: 30,
+            full_pct: 90,
+        };
         let speaker = ModelSource::Gguf("/nonexistent/m.gguf".into());
         app.generation = Some(Generation {
             id: 77,
@@ -6731,6 +6764,35 @@ mod tests {
         assert!(!app.should_quit);
         assert!(flash(&app).starts_with("copied"), "{}", flash(&app));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summarise_at_is_a_share_of_the_whole_window() {
+        // A thinking model whose replies were measured long keeps half the
+        // window for its reply; with Summarise at 80%, the chat may still
+        // fill 80% before it is summarised.
+        let p = ModelParams {
+            ctx_size: 8192,
+            reply_room: 4096,
+            room_cap: summarise_room_cap(8192, 80),
+            ..small_ctx()
+        };
+        assert_eq!(context_budget(&p).1, 1638);
+        // ~55% of the window: not yet (it was summarised here before).
+        let s = long_chat(20);
+        let used: usize = s.messages.iter().map(|m| est_tokens(&m.content, 3.0)).sum();
+        assert!(used > 8192 / 2 && used < 8192 * 80 / 100, "{used}");
+        assert_eq!(plan_compaction(&s, &p, 0, 80, false), None);
+        // Past 80%: summarised, and the plan says how full it is.
+        let s = long_chat(32);
+        let plan = plan_compaction(&s, &p, 0, 80, false).expect("over 80%");
+        assert!(plan.full_pct > 80, "{}", plan.full_pct);
+        // Summarise at 50% summarises the same chat as before.
+        let p50 = ModelParams {
+            room_cap: summarise_room_cap(8192, 50),
+            ..p.clone()
+        };
+        assert!(plan_compaction(&long_chat(20), &p50, 0, 50, false).is_some());
     }
 
     #[test]

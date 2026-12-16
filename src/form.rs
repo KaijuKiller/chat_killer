@@ -531,6 +531,7 @@ pub fn params_from(f: &Form) -> ModelParams {
         mmproj: f.get("mmproj").trim().to_string(),
         bytes_per_token: 0.0,
         reply_room: 0,
+        room_cap: 0,
         image_tokens: 0,
     }
 }
@@ -682,7 +683,7 @@ pub fn settings_fields(s: &ServerSettings, gpus: &[GpuInfo], locked: bool) -> Ve
             "Summarise at (%)",
             s.summarise_at,
             Kind::Int { min: 50, max: 95 },
-            "With Summarise: how full the context may get before older messages are summarised.",
+            "With Summarise: how much of the context window the chat may fill before older messages are summarised. The rest is kept for the reply.",
         ),
     ];
     if cfg!(feature = "agent") {
