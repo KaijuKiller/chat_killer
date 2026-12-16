@@ -20,7 +20,7 @@ optdepends=(
 # makepkg's LTO flags would leak into the bundled llama.cpp C++ build.
 options=('!lto')
 source=("$pkgname-$pkgver.tar.gz::$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('29c6c7b87d2ed07cd1343acdae63316f7f4443c9b45f42d7a2d945b03ccae893')
+sha256sums=('c09d999063ef506142acd565754f4332a2c73954b041f55ee1639bf94d5da1d1')
 
 # GPU build (optional): CHAT_KILLER_FEATURES=vulkan makepkg -si
 #   vulkan needs: vulkan-headers shaderc (and vulkan-icd-loader at runtime)
