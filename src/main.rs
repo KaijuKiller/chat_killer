@@ -14,6 +14,8 @@ mod desktop;
 mod editor;
 mod engine;
 mod form;
+mod palette;
+mod pictures;
 mod select;
 mod session;
 #[cfg(feature = "agent")]
@@ -405,6 +407,9 @@ fn main() -> ExitCode {
         }
     };
 
+    // Ask the terminal how it draws pictures (before reading any input).
+    app.pictures.detect(&app.cfg.server.images);
+
     let result = run(&mut terminal, &mut app);
     app.shutdown();
     restore_terminal();
@@ -421,8 +426,12 @@ fn main() -> ExitCode {
 fn run(terminal: &mut Term, app: &mut App) -> io::Result<()> {
     let mut dirty = true;
     let mut last_tick = Instant::now();
+    palette::listen();
     while !app.should_quit {
         if app.drain_backend() {
+            dirty = true;
+        }
+        if palette::reload_if_asked() {
             dirty = true;
         }
         if last_tick.elapsed() >= TICK {

@@ -531,6 +531,7 @@ pub fn params_from(f: &Form) -> ModelParams {
         mmproj: f.get("mmproj").trim().to_string(),
         bytes_per_token: 0.0,
         reply_room: 0,
+        room_cap: 0,
         image_tokens: 0,
     }
 }
@@ -611,7 +612,7 @@ pub fn settings_fields(s: &ServerSettings, gpus: &[GpuInfo], locked: bool) -> Ve
                     .map(|n| (n.to_string(), n.to_string()))
                     .collect(),
             ),
-            "←/→ or Enter to change; the preview is live. entropy is the default red and black.",
+            "←/→ or Enter to change; the preview is live. entropy is the default red and black; the bright themes use the Entropy_OS style guide's colours; system follows the desktop.",
         ),
         Field::new(
             "startup_timeout_secs",
@@ -682,7 +683,19 @@ pub fn settings_fields(s: &ServerSettings, gpus: &[GpuInfo], locked: bool) -> Ve
             "Summarise at (%)",
             s.summarise_at,
             Kind::Int { min: 50, max: 95 },
-            "With Summarise: how full the context may get before older messages are summarised.",
+            "With Summarise: how much of the context window the chat may fill before older messages are summarised. The rest is kept for the reply.",
+        ),
+        Field::new(
+            "images",
+            "Images in the chat",
+            &s.images,
+            Kind::Choice(
+                crate::pictures::MODES
+                    .iter()
+                    .map(|m| (m.to_string(), crate::pictures::mode_label(m).to_string()))
+                    .collect(),
+            ),
+            "Pictures: real images in Ghostty, kitty, WezTerm, foot and other terminals that can draw them, block previews elsewhere. Click a picture to open it. /images says what this terminal does.",
         ),
     ];
     if cfg!(feature = "agent") {
@@ -764,5 +777,9 @@ pub fn settings_from(f: &Form) -> ServerSettings {
             _ => "trim".into(),
         },
         summarise_at: (f.int("summarise_at").clamp(50, 95)) as u64,
+        images: match f.get("images") {
+            m @ ("blocks" | "off") => m.into(),
+            _ => "auto".into(),
+        },
     }
 }

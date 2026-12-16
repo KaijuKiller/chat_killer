@@ -27,7 +27,7 @@ Security problems go to [SECURITY.md](SECURITY.md) instead, not a public issue.
 
 ## Building
 
-Linux, with Rust 1.88 or newer, CMake, a C/C++ compiler and Clang/libclang:
+Linux, with Rust 1.90 or newer, CMake, a C/C++ compiler and Clang/libclang:
 
 ```bash
 cargo build --release                    # chat_killer

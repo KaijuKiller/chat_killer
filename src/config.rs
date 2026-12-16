@@ -88,6 +88,9 @@ pub struct ServerSettings {
     /// "summarise": summarise once the chat fills this much (percent) of
     /// the room in the context window.
     pub summarise_at: u64,
+    /// How attached images are shown in the chat: "auto" (pictures, as
+    /// well as the terminal can draw them), "blocks" or "off" (names only).
+    pub images: String,
 }
 
 /// The ways of handling a full context window.
@@ -120,6 +123,7 @@ impl Default for ServerSettings {
             search_url: SEARCH_URL.into(),
             context_mode: "trim".into(),
             summarise_at: 80,
+            images: "auto".into(),
         }
     }
 }
@@ -162,6 +166,11 @@ pub struct ModelParams {
     /// lengths, and for continuing a reply; not saved with the parameters.
     #[serde(skip)]
     pub reply_room: usize,
+    /// Most tokens the reply's room may take (0 = no limit). With
+    /// Summarise, this keeps the chat itself allowed up to "Summarise at"
+    /// of the window; a longer reply is carried on mid-way. Not saved.
+    #[serde(skip)]
+    pub room_cap: usize,
     /// Tokens an image takes up for this model (0 = not measured yet). Kept
     /// in `Config::image_tokens`, not with the parameters.
     #[serde(skip)]
@@ -219,6 +228,7 @@ impl Default for ModelParams {
             mmproj: String::new(),
             bytes_per_token: 0.0,
             reply_room: 0,
+            room_cap: 0,
             image_tokens: 0,
         }
     }

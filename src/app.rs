@@ -363,6 +363,11 @@ pub struct App {
     pub chat_layout: (String, usize),
     pub selection: Option<Selection>,
     last_click: Option<(Instant, u16, u16)>,
+    /// How the terminal draws images, and the pictures it has been sent.
+    pub pictures: crate::pictures::Pictures,
+    /// Where each visible picture's frame is on screen, for clicks.
+    pub chat_pictures: Vec<(Rect, PathBuf)>,
+    last_picture_open: Option<Instant>,
 }
 
 const HISTORY_MAX: usize = 500;
@@ -453,6 +458,9 @@ impl App {
             chat_layout: (String::new(), 0),
             selection: None,
             last_click: None,
+            pictures: Default::default(),
+            chat_pictures: Vec::new(),
+            last_picture_open: None,
             paths,
         };
         for w in warnings {
@@ -840,6 +848,7 @@ impl App {
                     sel.dragging = false;
                     if sel.is_empty() {
                         self.selection = None;
+                        self.open_picture_at(pos);
                     } else if self.cfg.server.copy_on_select {
                         self.copy_selection();
                     }
@@ -1535,6 +1544,9 @@ impl App {
         if old.mouse != s.mouse {
             self.mouse_changed = true;
         }
+        if old.images != s.images {
+            self.pictures.set_mode(&s.images);
+        }
         crate::theme::set(&s.theme);
         let gpu_changed = old.gpu != s.gpu;
         let ollama_changed = old.ollama_url != s.ollama_url;
@@ -1550,6 +1562,29 @@ impl App {
         }
         if ollama_changed && matches!(current, Some(ModelSource::Ollama(_))) {
             self.notice("Ollama URL changed — type /reload to reconnect");
+        }
+    }
+
+    /// A click on a picture's frame opens the image in the desktop's viewer.
+    fn open_picture_at(&mut self, pos: Position) {
+        let Some(path) = self
+            .chat_pictures
+            .iter()
+            .find(|(r, _)| r.contains(pos))
+            .map(|(_, p)| p.clone())
+        else {
+            return;
+        };
+        // a double click opens it once
+        if self
+            .last_picture_open
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.last_picture_open = Some(Instant::now());
+        if let Err(e) = crate::pictures::open_with_desktop(&path.to_string_lossy()) {
+            self.error(format!("cannot open the image: {e}"));
         }
     }
 
@@ -2040,9 +2075,14 @@ impl App {
     /// the reply waiting to be carried on there, if any.
     fn turn_params(&self, idx: usize, speaker: &ModelSource) -> ModelParams {
         let mut p = self.cfg.params_for(speaker);
+        let (ctx, _) = context_budget(&p);
         if let Some(r) = self.resume_for(idx, speaker) {
-            let (ctx, _) = context_budget(&p);
             p.reply_room = p.reply_room.max(r.tokens + ctx / 4);
+        } else if self.summarising() {
+            // The chat may fill "Summarise at" of the window before it is
+            // summarised; the reply gets the rest (and is carried on if it
+            // needs more).
+            p.room_cap = summarise_room_cap(ctx, self.cfg.server.summarise_at);
         }
         p
     }
@@ -2256,11 +2296,17 @@ impl App {
             .chat(speaker, msgs, &params, &self.cfg.server, GenOpts::default())
             .inspect_err(|e| self.error(format!("couldn't summarise the older messages: {e}")))?;
         let who = self.cfg.display_name(speaker);
-        self.sessions[idx].push(Message::new(
-            Role::Notice,
-            format!("the chat is getting too big for the context window — {who} is summarising {n} older messages first (Esc stops)"),
-            None,
-        ));
+        let full = plan.full_pct;
+        let text = if then_reply {
+            format!(
+                "the chat takes up {full}% of the context window — {who} is summarising {n} older messages first (Esc stops)"
+            )
+        } else {
+            format!(
+                "{who} is summarising {n} older messages (the chat takes up {full}% of the context window; Esc stops)"
+            )
+        };
+        self.sessions[idx].push(Message::new(Role::Notice, text, None));
         self.generation = Some(Generation {
             id,
             session_id: self.sessions[idx].id.clone(),
@@ -4255,6 +4301,12 @@ impl App {
                 self.notice(format!("{old} is now known as {}", self.cfg.server.nick));
             }
             "sidebar" => self.sidebar_visible = !self.sidebar_visible,
+            "images" | "pictures" => {
+                self.notice(format!(
+                    "images in the chat: {} — change it in Settings (F2) → Images in the chat",
+                    self.pictures.describe()
+                ));
+            }
             "theme" | "colors" | "colours" => {
                 if arg.is_empty() {
                     let list = crate::theme::NAMES.join(", ");
@@ -4262,8 +4314,10 @@ impl App {
                         "theme: {} — available: {list}",
                         self.cfg.server.theme
                     ));
-                } else if crate::theme::set(arg) {
-                    self.cfg.server.theme = crate::theme::th().name.to_string();
+                } else if let Some(name) = crate::theme::canonical(arg)
+                    && crate::theme::set(name)
+                {
+                    self.cfg.server.theme = name.to_string();
                     self.save_config();
                     self.set_flash(format!("theme set to {}", self.cfg.server.theme));
                 } else {
@@ -4449,8 +4503,17 @@ fn context_budget(p: &ModelParams) -> (usize, usize) {
     };
     // More for models that write long replies, or to continue a reply that
     // filled the window; the chat keeps at least a little room.
-    let reserve = base.max(p.reply_room.min(ctx.saturating_sub(512)));
+    let mut reserve = base.max(p.reply_room.min(ctx.saturating_sub(512)));
+    if p.room_cap > 0 {
+        reserve = reserve.min(p.room_cap);
+    }
     (ctx, reserve)
+}
+
+/// The most room kept for the reply when chats are summarised at `at_pct`
+/// percent of the window: the rest of the window, and at least 256 tokens.
+fn summarise_room_cap(ctx: usize, at_pct: u64) -> usize {
+    (ctx * 100usize.saturating_sub(at_pct as usize) / 100).max(256)
 }
 
 /// Token estimate for a message: its bytes divided by the model's bytes per
@@ -4589,6 +4652,8 @@ fn assemble_context(
 pub struct CompactPlan {
     pub from: usize,
     pub to: usize,
+    /// How much of the context window the chat takes up, in percent.
+    pub full_pct: usize,
 }
 
 /// Share of the room kept as recent messages, word for word.
@@ -4611,7 +4676,13 @@ pub fn plan_compaction(
 ) -> Option<CompactPlan> {
     let (ctx, reserve) = context_budget(p);
     let ratio = p.token_ratio();
-    let room = ctx.saturating_sub(reserve).saturating_sub(system_cost);
+    // The chat (system prompt included) may fill `at_pct` of the window, as
+    // long as the room for the reply is left too.
+    let limit = ctx * at_pct as usize / 100;
+    let room = ctx
+        .saturating_sub(reserve)
+        .min(limit)
+        .saturating_sub(system_cost);
     let (from, summary) = summary_part(s, true);
     let msgs: Vec<(usize, usize)> = (from..s.messages.len())
         .filter(|&i| is_chat_role(s.messages[i].role) && !s.messages[i].content.trim().is_empty())
@@ -4619,7 +4690,7 @@ pub fn plan_compaction(
         .collect();
     let used = summary.as_deref().map_or(0, |t| est_tokens(t, ratio))
         + msgs.iter().map(|m| m.1).sum::<usize>();
-    if !force && used * 100 <= room * at_pct as usize {
+    if !force && used <= room {
         return None;
     }
     // Keep the newest messages as they are, at least the newest one.
@@ -4666,7 +4737,11 @@ pub fn plan_compaction(
     } else {
         msgs.get(first_kept).map_or(s.messages.len(), |m| m.0)
     };
-    Some(CompactPlan { from, to })
+    Some(CompactPlan {
+        from,
+        to,
+        full_pct: (system_cost + used) * 100 / ctx.max(1),
+    })
 }
 
 /// The same plan with about half the messages (None when too few are left).
@@ -4682,8 +4757,8 @@ fn smaller_plan(s: &Session, plan: CompactPlan) -> Option<CompactPlan> {
         k -= 1;
     }
     Some(CompactPlan {
-        from: plan.from,
         to: chat[k],
+        ..plan
     })
 }
 
@@ -4949,7 +5024,7 @@ impl App {
             arg.trim().to_string()
         };
         let url = search_url(&self.cfg.server.search_url, &terms);
-        match open_in_browser(&url) {
+        match crate::pictures::open_with_desktop(&url) {
             Ok(()) => self.set_flash(format!("opened in your browser: {terms}")),
             Err(e) => self.error(format!(
                 "could not open your browser ({e}) — search for: {terms}"
@@ -5080,24 +5155,6 @@ fn search_url(template: &str, terms: &str) -> String {
         crate::config::SEARCH_URL
     };
     template.replacen("{}", &q, 1)
-}
-
-/// Open a URL with the desktop's opener, detached from the terminal.
-#[cfg(feature = "agent")]
-fn open_in_browser(url: &str) -> Result<(), String> {
-    let opener = if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    std::process::Command::new(opener)
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("{opener}: {e}"))
 }
 
 #[cfg(test)]
@@ -6255,6 +6312,7 @@ mod tests {
             CompactPlan {
                 from: 4,
                 to: s.messages.len(),
+                full_pct: 90,
             },
             "john",
         );
@@ -6289,7 +6347,11 @@ mod tests {
         let si = app.current;
         let long = long_chat(20);
         app.sessions[si].messages = long.messages;
-        let plan = CompactPlan { from: 0, to: 30 };
+        let plan = CompactPlan {
+            from: 0,
+            to: 30,
+            full_pct: 90,
+        };
         let speaker = ModelSource::Gguf("/nonexistent/m.gguf".into());
         app.generation = Some(Generation {
             id: 77,
@@ -6734,6 +6796,35 @@ mod tests {
     }
 
     #[test]
+    fn summarise_at_is_a_share_of_the_whole_window() {
+        // A thinking model whose replies were measured long keeps half the
+        // window for its reply; with Summarise at 80%, the chat may still
+        // fill 80% before it is summarised.
+        let p = ModelParams {
+            ctx_size: 8192,
+            reply_room: 4096,
+            room_cap: summarise_room_cap(8192, 80),
+            ..small_ctx()
+        };
+        assert_eq!(context_budget(&p).1, 1638);
+        // ~55% of the window: not yet (it was summarised here before).
+        let s = long_chat(20);
+        let used: usize = s.messages.iter().map(|m| est_tokens(&m.content, 3.0)).sum();
+        assert!(used > 8192 / 2 && used < 8192 * 80 / 100, "{used}");
+        assert_eq!(plan_compaction(&s, &p, 0, 80, false), None);
+        // Past 80%: summarised, and the plan says how full it is.
+        let s = long_chat(32);
+        let plan = plan_compaction(&s, &p, 0, 80, false).expect("over 80%");
+        assert!(plan.full_pct > 80, "{}", plan.full_pct);
+        // Summarise at 50% summarises the same chat as before.
+        let p50 = ModelParams {
+            room_cap: summarise_room_cap(8192, 50),
+            ..p.clone()
+        };
+        assert!(plan_compaction(&long_chat(20), &p50, 0, 50, false).is_some());
+    }
+
+    #[test]
     fn reply_room() {
         let p = |max_tokens: i64, reply_room: usize| ModelParams {
             ctx_size: 32000,
@@ -7029,6 +7120,88 @@ mod tests {
         assert_eq!(m.content, "shot.png (80 B) — the image is attached.");
         assert_eq!(m.images.len(), 1);
         assert_eq!(m.images[0].name, "shot.png");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pictures_in_the_chat() {
+        let root = std::env::temp_dir().join(format!("ck-app-pictures-{}", std::process::id()));
+        let (mut app, _) = demo_app(&root);
+        let files = root.join("files");
+        std::fs::create_dir_all(&files).unwrap();
+        let png = files.join("landing-mockup.png");
+        image::RgbImage::from_fn(320, 180, |x, y| {
+            image::Rgb([(x * 255 / 320) as u8, (y * 255 / 180) as u8, 90])
+        })
+        .save(&png)
+        .unwrap();
+        let mut s = Session::new("main");
+        s.push(msg(Role::User, "here's the mockup", Some("kaiju"), 1));
+        app.sessions = vec![s];
+        app.current = 0;
+        let img = app.store_image(0, &png).unwrap();
+        app.sessions[0].messages[0].images = vec![img];
+        app.sessions[0].push(msg(Role::Assistant, "looks good", Some("Inkling"), 2));
+
+        let (w, h) = (100u16, 34u16);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let rows: Vec<String> = (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect())
+            .collect();
+        let screen = rows.join("\n");
+        // text first, then the frame with the picture, then the tab
+        let text = rows
+            .iter()
+            .position(|r| r.contains("here's the mockup"))
+            .unwrap();
+        assert!(rows[text + 1].contains('┌'), "{screen}");
+        assert!(rows[text + 2].contains(['▀', '▄']), "{screen}");
+        let tab = rows
+            .iter()
+            .position(|r| r.contains("│ landing-mockup.png │"))
+            .unwrap();
+        assert!(rows[tab].contains("320×180 · "), "{screen}");
+        assert!(rows[tab - 1].contains('┬') && rows[tab - 1].contains('┘'));
+        assert!(rows[tab + 1].contains('└'));
+        assert!(rows[tab + 2].contains("looks good"));
+        assert!(!screen.contains("[image:"));
+        // the frame is clickable
+        assert_eq!(app.chat_pictures.len(), 1);
+        let (r, p) = &app.chat_pictures[0];
+        assert_eq!(r.height as usize, tab + 2 - (text + 1));
+        assert!(p.ends_with(&app.sessions[0].messages[0].images[0].file));
+
+        // names only
+        app.pictures.detect("off");
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let screen: String = (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        assert!(screen.contains("[image: landing-mockup.png"), "{screen}");
+        assert!(!screen.contains('┌'));
+        assert!(app.chat_pictures.is_empty());
+
+        if let Ok(dir) = std::env::var("CK_SCREEN_DIR") {
+            crate::theme::set_truecolor(true);
+            for name in ["entropy", "entropy bright"] {
+                crate::theme::set(name);
+                app.pictures.detect("blocks");
+                std::fs::write(
+                    format!("{dir}/pictures-{}.html", name.replace(' ', "-")),
+                    page(name, &screen_html(&mut app, 100, 34)),
+                )
+                .unwrap();
+            }
+            crate::theme::set("entropy");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -1,8 +1,8 @@
 [package]
 name = "chat_killer_launcher"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.90"
 authors = ["KaijuKiller", "Claude (Anthropic)"]
 description = "Single-file launcher for chat_killer: unpacks the bundled app once, then runs it"
 license = "MIT"

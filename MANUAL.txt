@@ -5,7 +5,7 @@
                      An IRC-style terminal chat client for
                         local large language models
 
-                              User Manual  -  v0.7.0
+                              User Manual  -  v0.7.1
 
 ================================================================================
 
@@ -53,8 +53,8 @@ that run on your own computer. Its look and feel are modelled on classic
 IRC clients such as irssi: a topic bar at the top, a channel list on the
 left, timestamped "<nick> message" lines, a status bar, and a one-line input
 prompt at the bottom. The default colour theme, "entropy", is red on a warm
-near-black; five other themes are built in. All frames have square
-corners.
+near-black; twelve other themes are built in, plus "system", which
+follows the Entropy_OS desktop palette. All frames have square corners.
 
 chat_killer is ONE SELF-CONTAINED PROGRAM. The llama.cpp inference engine
 is compiled into it, so there is no separate model server to install,
@@ -90,7 +90,7 @@ Main features:
     is told its own name.
   * Multiple chat sessions ("channels"), each saved automatically to disk.
   * A sidebar for moving between sessions and reloading saved models.
-  * A settings menu with six colour themes (live preview).
+  * A settings menu with thirteen colour themes (live preview).
   * Highlighting and copying text with the mouse.
   * A separate program, chat_killer-agent, whose "agent chats" let the
     model read files in a folder you choose (section 22).
@@ -122,7 +122,7 @@ To BUILD chat_killer yourself (not needed for the prebuilt version):
 
   * Linux. Building on macOS and Windows has never been tried; the
     agent build and the single-file version are Linux-only.
-  * Rust 1.88 or newer (the project uses the 2024 edition).
+  * Rust 1.90 or newer (the project uses the 2024 edition).
     Install from https://rustup.rs if you don't have it.
   * CMake, a C and C++ compiler (gcc or clang), and Clang/libclang.
     These compile the built-in llama.cpp engine.
@@ -168,8 +168,8 @@ WHICH DOWNLOAD?
   Each comes in two forms with exactly the same contents. Use whichever
   you like:
 
-    chat_killer-0.7.0-x86_64                  the single-file version
-    chat_killer-0.7.0-1-x86_64.pkg.tar.zst    the Arch Linux package
+    chat_killer-0.7.1-x86_64                  the single-file version
+    chat_killer-0.7.1-1-x86_64.pkg.tar.zst    the Arch Linux package
 
 WHAT'S INSIDE
 
@@ -189,13 +189,13 @@ WHAT'S INSIDE
 
 OPTION A: THE SINGLE FILE
 
-    chmod +x chat_killer-0.7.0-x86_64
-    ./chat_killer-0.7.0-x86_64
+    chmod +x chat_killer-0.7.1-x86_64
+    ./chat_killer-0.7.1-x86_64
 
   That's all. To run it as "chat_killer" from anywhere, copy it into a
   folder on your PATH:
 
-    install -m755 chat_killer-0.7.0-x86_64 ~/.local/bin/chat_killer
+    install -m755 chat_killer-0.7.1-x86_64 ~/.local/bin/chat_killer
 
   How it works: the file is a small launcher with the real program and
   its libraries packed inside. On the first run of each version it
@@ -214,7 +214,7 @@ OPTION A: THE SINGLE FILE
 
   To start it from your applications menu, run once:
 
-    ./chat_killer-0.7.0-x86_64 --install-desktop
+    ./chat_killer-0.7.1-x86_64 --install-desktop
 
   This adds a menu entry and icon for you only, in
   ~/.local/share/applications and ~/.local/share/icons, pointing at the
@@ -224,7 +224,7 @@ OPTION A: THE SINGLE FILE
 
 OPTION B: THE ARCH LINUX PACKAGE
 
-    sudo pacman -U chat_killer-0.7.0-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-0.7.1-1-x86_64.pkg.tar.zst
 
   This installs (and pacman tracks):
 
@@ -854,12 +854,14 @@ estimate then uses that model's own ratio, with a 15% margin.
 
 SUMMARISING
 
-With "summarise", before a reply chat_killer checks how full the chat
-would make the room in the context window (the same estimate as above).
-Once it passes "Summarise at" (default 80%), the loaded model first
-writes a summary of the older messages:
+With "summarise", before a reply chat_killer checks how much of the
+context window the chat takes up (system prompt included, the same
+estimate as above). "Summarise at" (default 80%) is a share of the WHOLE
+window: the chat may fill that much, and the rest is kept for the reply.
+Once the chat passes it, the loaded model first writes a summary of the
+older messages:
 
-    -*- the chat is getting too big for the context window — Qwen is
+    -*- the chat takes up 82% of the context window — Qwen is
         summarising 34 older messages first (Esc stops)
     -*- summarised 34 older messages (~9.1k → ~420 tokens) — /summary
         shows it
@@ -1212,9 +1214,16 @@ parameter menu (section 12).
       Default: trim
 
   Summarise at (%)
-      With summarise: how full the room in the context window may get
-      before the older messages are summarised. 50 to 95.
+      With summarise: how much of the whole context window the chat
+      may fill before the older messages are summarised. The rest is
+      kept for the reply (a reply that runs longer is carried on as
+      usual). 50 to 95.
       Default: 80
+
+  Images in the chat
+      How attached images are shown (section 24): pictures (as well as
+      the terminal can draw them), block previews, or names only.
+      Default: pictures
 
   Agent panel  (chat_killer-agent only)
       Where agent chats show the agent panel (section 22): automatic,
@@ -1239,22 +1248,51 @@ APPLYING CHANGES
 
 COLOUR THEMES
 
-  Every theme shares the same warm near-black background and text
-  colours and changes the accent colours (bars, borders, nicks,
-  highlights and code blocks):
+  Each colour comes in two versions. The plain one has the warm
+  near-black background and soft accents chat_killer has always had;
+  the "bright" one uses the Entropy_OS style guide's colours: a deeper
+  background, stronger accents and higher-contrast bars.
 
-    entropy    red on black (the default;
-               "crimson", the old name, still works)
-    emerald    green
-    cobalt     blue
-    amber      orange
-    amethyst   purple
-    mono       greys only
+    entropy    entropy bright     red (entropy is the default;
+                                  "crimson", the old name, still works)
+    emerald    emerald bright     green
+    cobalt     cobalt bright      blue
+    amber      amber bright       orange
+    amethyst   amethyst bright    purple
+    mono       mono bright        greys only
+    system                        the Entropy_OS desktop palette
 
   Besides the Settings menu, you can use the command:
 
-    /theme            show the current theme and list them all
-    /theme cobalt     switch to cobalt and save it
+    /theme                  show the current theme and list them all
+    /theme cobalt           switch to cobalt and save it
+    /theme entropy bright   two words are fine ("entropy-bright" too)
+
+THE SYSTEM THEME
+
+  "system" takes its colours from the desktop's palette file, the first
+  of these that exists:
+
+    $XDG_CONFIG_HOME/entropy/palette.toml   (normally ~/.config/...)
+    /etc/entropy/theme/palette.toml
+
+  It reads these keys, as "#rrggbb" values; any that are missing take
+  the entropy bright colours, and with no file at all the theme looks
+  like entropy:
+
+    [bg]      base, line
+    [fg]      primary, secondary, muted
+    [red]     primary, bright, mid, dim, deep
+    [status]  ok, error
+
+  When the desktop changes its palette it sends SIGUSR1, and chat_killer
+  recolours at once; you can do the same by hand:
+
+    pkill -USR1 chat_killer
+
+  While it uses the system theme, chat_killer adds its name to
+  ~/.config/entropy/themed-apps (only if the entropy folder exists) so
+  the desktop knows to signal it.
 
   The theme is saved in config.json and used every time chat_killer
   starts.
@@ -1556,6 +1594,7 @@ OTHER
   /settings | set | config   Open the settings menu.
   /nick <name>               Change your own nick.
   /theme [name] | colors     Switch colour theme, or list them.
+  /images                    Say how this terminal shows images.
   /sidebar                   Show / hide the sidebar.
   /help | h | ?              Show help.
   /quit | exit | q           Quit.
@@ -1925,7 +1964,7 @@ STOPPING A REPLY
     The model is newer than the llama.cpp built into your chat_killer:
     either its architecture or the way its tokenizer splits text. The
     version "chat_killer --version" shows which llama.cpp it has, e.g.
-    "chat_killer 0.7.0 (llama.cpp 8b8de44)". Brand-new model families
+    "chat_killer 0.7.1 (llama.cpp 8b8de44)". Brand-new model families
     need a chat_killer built with a newer llama.cpp; until then, run the
     model through Ollama if Ollama already supports it. (0.4.1 added
     Inkling 2; 0.6.4 added Qwen 4.)
@@ -2418,13 +2457,13 @@ INSTALLING
 
   It comes as its own files, next to the normal ones:
 
-    chat_killer-agent-0.7.0-x86_64                  single file
-    chat_killer-agent-0.7.0-1-x86_64.pkg.tar.zst    Arch package
+    chat_killer-agent-0.7.1-x86_64                  single file
+    chat_killer-agent-0.7.1-1-x86_64.pkg.tar.zst    Arch package
 
   (and the same for aarch64). Install exactly like chat_killer
   (section 3), e.g.
 
-    sudo pacman -U chat_killer-agent-0.7.0-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-agent-0.7.1-1-x86_64.pkg.tar.zst
 
   and start it with:  chat_killer-agent
 
@@ -2800,7 +2839,37 @@ Write your question and press Enter, or press Enter on an empty line to
 send the image alone. /image lists the waiting images, and /image clear
 drops them.
 
-In the chat, the image appears by name and size:
+In the chat, the image is shown under your message, in a frame with
+its file name on a tab underneath and its size on the right:
+
+    <you> what does this error mean?
+          ┌──────────────────────────────────────────┐
+          │                                          │
+          │            (the picture)                 │
+          │                                          │
+          ├────────────────┬─────────────────────────┘
+          │ screenshot.png │         1280×720 · 214.3 KB
+          └────────────────┘
+
+Click the frame to open the image in your image viewer.
+
+How the picture looks depends on the terminal:
+
+  * Ghostty, kitty and WezTerm draw the real picture (kitty's graphics
+    protocol, or iTerm2's in WezTerm and iTerm2).
+  * foot, xterm (started with "-ti vt340") and other terminals with
+    sixel graphics draw it with sixel. (Konsole's sixel support is
+    unreliable, so Konsole gets the block preview.)
+  * Everywhere else, including the Linux console, you get a block
+    preview made of coloured half-characters, in the same frame.
+  * In tmux, pictures need "set -g allow-passthrough on" in your
+    tmux.conf; without it you get the block preview.
+
+chat_killer asks the terminal what it can draw when it starts, and /images
+says what it found. To choose yourself, use "Images in the chat" in the
+settings (section 11), or set CHAT_KILLER_IMAGES to kitty, sixel, iterm2,
+blocks or off before starting chat_killer. With "names only" (or in a very
+small window) the image appears by name and size instead:
 
     <you> [image: screenshot.png · 214.3 KB]
           what does this error mean?

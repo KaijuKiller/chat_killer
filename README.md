@@ -3,7 +3,8 @@
 An IRC-style terminal chat client for local LLMs. It is **one self-contained program**:
 llama.cpp is built in, so GGUF models run inside chat_killer itself, with no separate
 server to install or manage. It also works with **Ollama** models. The default colour
-theme, *entropy*, is red on black with square corners; five others are built in.
+theme, *entropy*, is red on black with square corners; twelve others are built in, plus a
+*system* theme that follows the Entropy_OS desktop palette.
 
 ![chat_killer: an IRC-style chat with a local model, sessions and models in the sidebar](docs/screenshots/chat.png)
 
@@ -41,6 +42,9 @@ report anything that looks wrong.
   load their vision projector (the `mmproj` file next to the model) automatically. Ollama
   vision models get the images too. In agent chats, such a model can look at images in the
   workspace with a `view_image` tool. PNG, JPEG, GIF and BMP files work.
+- **Pictures in the chat.** Attached images are shown in a frame with the file name on a tab
+  underneath; click one to open it. Ghostty, kitty and WezTerm show the real picture, sixel
+  terminals (foot, xterm) too, and other terminals a block preview.
 - **Ollama**: browse local models (F4), pull new ones with a progress bar, and chat. If an
   Ollama server is already running, chat_killer uses it and never stops it. If none is
   running but Ollama is installed, chat_killer starts a private one on a free port and
@@ -69,8 +73,10 @@ report anything that looks wrong.
 - **Model nicknames.** Set one in the parameter menu, or with `/name Rosie` while the
   model is loaded. The nickname is saved with the model. It appears in the chat, top bar
   and sidebar in every session, and the model is told its name in its system prompt.
-- **Colour themes**: entropy (default), emerald, cobalt, amber, amethyst and mono. Pick one
-  in Settings (F2) with a live preview, or use `/theme <name>`.
+- **Colour themes**: entropy (default), emerald, cobalt, amber, amethyst and mono, each also
+  in a *bright* version in the Entropy_OS style guide's colours, plus *system*, which reads
+  the desktop's `palette.toml` and recolours live on SIGUSR1. Pick one in Settings (F2) with
+  a live preview, or use `/theme <name>` (e.g. `/theme entropy bright`).
 - **Left sidebar** with the session list (each session is a saved chat log) and your saved
   models. Navigate with the keyboard or mouse. `/export` writes an irssi-style `.log` file.
 - **Numbered sessions.** Alt+1…9 and Alt+0 jump to the first ten, `/go 12` or `/go name` to
@@ -130,7 +136,7 @@ files in a folder you choose, and keeps going until the job is done. In a chat, 
 
   ![The agent panel right of an agent chat: workspace, context use and the changed files](docs/screenshots/agent-panel.png)
 - **Installs next to chat_killer**, with its own single file and pacman package
-  (`chat_killer-agent-0.7.0-1-x86_64.pkg.tar.zst`). Both share your settings, models and chats;
+  (`chat_killer-agent-0.7.1-1-x86_64.pkg.tar.zst`). Both share your settings, models and chats;
   agent chats are marked `%`. The normal chat_killer contains no agent code at all.
 - **Works best with tool-trained models** (Qwen, Llama 3.1+, Mistral, Hermes) and a context of
   16384+ tokens. See MANUAL.txt section 22.
@@ -149,18 +155,18 @@ quietly runs on the CPU. Everything is inside the download, so it all works offl
 
 **Single file**, which runs anywhere and needs no installation:
 ```bash
-chmod +x chat_killer-0.7.0-x86_64
-./chat_killer-0.7.0-x86_64
+chmod +x chat_killer-0.7.1-x86_64
+./chat_killer-0.7.1-x86_64
 ```
 On first run it unpacks itself (about 60 MB) into `~/.cache/chat_killer/<version>/`, which
 takes about a second. Later runs start instantly. To run it as `chat_killer`, copy it somewhere
-on your PATH, e.g. `install -m755 chat_killer-0.7.0-x86_64 ~/.local/bin/chat_killer`.
+on your PATH, e.g. `install -m755 chat_killer-0.7.1-x86_64 ~/.local/bin/chat_killer`.
 To add it to your applications menu (it opens in your terminal), run it once with
 `--install-desktop`; `--uninstall-desktop` takes it out again.
 
 **Arch Linux package**, installed with pacman:
 ```bash
-sudo pacman -U chat_killer-0.7.0-1-x86_64.pkg.tar.zst      # or ...-aarch64.pkg.tar.zst
+sudo pacman -U chat_killer-0.7.1-1-x86_64.pkg.tar.zst      # or ...-aarch64.pkg.tar.zst
 ```
 It installs into `/usr/lib/chat_killer/` (plus `/usr/bin/chat_killer`, the docs and an
 applications menu entry), with
@@ -186,7 +192,7 @@ recent architectures such as Inkling 2 and Qwen 4. The updated bindings live in 
 records the llama.cpp revision, and `chat_killer --version` prints it.
 
 You need:
-- Rust 1.88+ (edition 2024)
+- Rust 1.90+ (edition 2024)
 - CMake, a C/C++ compiler, and Clang/libclang (used to build llama.cpp)
 
 ```bash
@@ -206,9 +212,10 @@ files. The recipe that builds the package from source instead is `packaging/arch
 
 ## Themes
 
-Six colour themes, switched in Settings (F2) or with `/theme`:
+Six colours, each in a plain and a *bright* version, plus *system* (the Entropy_OS desktop
+palette). Switch in Settings (F2) or with `/theme`:
 
-![The six themes: entropy, emerald, cobalt, amber, amethyst and mono](docs/screenshots/themes.png)
+![The themes: entropy, emerald, cobalt, amber, amethyst and mono, plain and bright](docs/screenshots/themes.png)
 
 ## Keys
 | Key | Action |
