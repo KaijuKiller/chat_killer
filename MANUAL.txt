@@ -1220,6 +1220,11 @@ parameter menu (section 12).
       usual). 50 to 95.
       Default: 80
 
+  Images in the chat
+      How attached images are shown (section 24): pictures (as well as
+      the terminal can draw them), block previews, or names only.
+      Default: pictures
+
   Agent panel  (chat_killer-agent only)
       Where agent chats show the agent panel (section 22): automatic,
       right of the chat, under the sessions, or below the chat.
@@ -1589,6 +1594,7 @@ OTHER
   /settings | set | config   Open the settings menu.
   /nick <name>               Change your own nick.
   /theme [name] | colors     Switch colour theme, or list them.
+  /images                    Say how this terminal shows images.
   /sidebar                   Show / hide the sidebar.
   /help | h | ?              Show help.
   /quit | exit | q           Quit.
@@ -2833,7 +2839,37 @@ Write your question and press Enter, or press Enter on an empty line to
 send the image alone. /image lists the waiting images, and /image clear
 drops them.
 
-In the chat, the image appears by name and size:
+In the chat, the image is shown under your message, in a frame with
+its file name on a tab underneath and its size on the right:
+
+    <you> what does this error mean?
+          ┌──────────────────────────────────────────┐
+          │                                          │
+          │            (the picture)                 │
+          │                                          │
+          ├────────────────┬─────────────────────────┘
+          │ screenshot.png │         1280×720 · 214.3 KB
+          └────────────────┘
+
+Click the frame to open the image in your image viewer.
+
+How the picture looks depends on the terminal:
+
+  * Ghostty, kitty and WezTerm draw the real picture (kitty's graphics
+    protocol, or iTerm2's in WezTerm and iTerm2).
+  * foot, xterm (started with "-ti vt340") and other terminals with
+    sixel graphics draw it with sixel. (Konsole's sixel support is
+    unreliable, so Konsole gets the block preview.)
+  * Everywhere else, including the Linux console, you get a block
+    preview made of coloured half-characters, in the same frame.
+  * In tmux, pictures need "set -g allow-passthrough on" in your
+    tmux.conf; without it you get the block preview.
+
+chat_killer asks the terminal what it can draw when it starts, and /images
+says what it found. To choose yourself, use "Images in the chat" in the
+settings (section 11), or set CHAT_KILLER_IMAGES to kitty, sixel, iterm2,
+blocks or off before starting chat_killer. With "names only" (or in a very
+small window) the image appears by name and size instead:
 
     <you> [image: screenshot.png · 214.3 KB]
           what does this error mean?

@@ -42,6 +42,9 @@ report anything that looks wrong.
   load their vision projector (the `mmproj` file next to the model) automatically. Ollama
   vision models get the images too. In agent chats, such a model can look at images in the
   workspace with a `view_image` tool. PNG, JPEG, GIF and BMP files work.
+- **Pictures in the chat.** Attached images are shown in a frame with the file name on a tab
+  underneath; click one to open it. Ghostty, kitty and WezTerm show the real picture, sixel
+  terminals (foot, xterm) too, and other terminals a block preview.
 - **Ollama**: browse local models (F4), pull new ones with a progress bar, and chat. If an
   Ollama server is already running, chat_killer uses it and never stops it. If none is
   running but Ollama is installed, chat_killer starts a private one on a free port and

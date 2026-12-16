@@ -106,7 +106,9 @@ const fn idx(hex: u32) -> Color {
 }
 
 /// The shared neutrals of the classic themes.
-const CLASSIC: [u32; 7] = [0x0b0a0a, 0xd8d0d0, 0x7a7072, 0xece6e6, 0x3d3638, 0x7fa36b, 0xd27891];
+const CLASSIC: [u32; 7] = [
+    0x0b0a0a, 0xd8d0d0, 0x7a7072, 0xece6e6, 0x3d3638, 0x7fa36b, 0xd27891,
+];
 
 /// A classic theme: its 24-bit colours (accent, bright, dark, mid, code, on
 /// accent) and hand-picked 256-colour ones (nearest-match would turn the
@@ -235,7 +237,13 @@ const fn bright(name: &'static str, b: Bright) -> (Palette, Palette) {
     (b.palette(name, true), b.palette(name, false))
 }
 
-const fn with(reds: [u32; 5], border: u32, code: u32, on_accent: u32, neutrals: [u32; 5]) -> Bright {
+const fn with(
+    reds: [u32; 5],
+    border: u32,
+    code: u32,
+    on_accent: u32,
+    neutrals: [u32; 5],
+) -> Bright {
     Bright {
         reds,
         border,
@@ -268,37 +276,86 @@ pub const NAMES: [&str; 13] = [
 
 /// The fixed themes, 24-bit and 256-colour, in the order of `NAMES`.
 const THEMES: [(Palette, Palette); 12] = [
-    classic("entropy", [0xd41f2f, 0xff3d4f, 0x3b0a10, 0x8a1420, 0xf0b4b8, 0xffffff], [160, 196, 52, 88, 217, 231]),
+    classic(
+        "entropy",
+        [0xd41f2f, 0xff3d4f, 0x3b0a10, 0x8a1420, 0xf0b4b8, 0xffffff],
+        [160, 196, 52, 88, 217, 231],
+    ),
     bright("entropy bright", ENTROPY_BRIGHT),
-    classic("cobalt", [0x2f6fd4, 0x6fa3ff, 0x0a1a3b, 0x1f468a, 0xb4c8f0, 0xffffff], [33, 39, 17, 25, 153, 231]),
+    classic(
+        "cobalt",
+        [0x2f6fd4, 0x6fa3ff, 0x0a1a3b, 0x1f468a, 0xb4c8f0, 0xffffff],
+        [33, 39, 17, 25, 153, 231],
+    ),
     bright(
         "cobalt bright",
-        with([0x5aa0ff, 0x2f6fe0, 0x1f4fa8, 0x163a7d, 0x06163a], 0x142a5a, 0xb4c8f0, 0xffffff,
-            [0x04050a, 0xe2e6ec, 0x707887, 0xacb6c4, 0x5c6270]),
+        with(
+            [0x5aa0ff, 0x2f6fe0, 0x1f4fa8, 0x163a7d, 0x06163a],
+            0x142a5a,
+            0xb4c8f0,
+            0xffffff,
+            [0x04050a, 0xe2e6ec, 0x707887, 0xacb6c4, 0x5c6270],
+        ),
     ),
-    classic("emerald", [0x3f9e4a, 0x7fd88a, 0x0e2a12, 0x24642c, 0xb8e6bd, 0xffffff], [34, 46, 22, 28, 157, 231]),
+    classic(
+        "emerald",
+        [0x3f9e4a, 0x7fd88a, 0x0e2a12, 0x24642c, 0xb8e6bd, 0xffffff],
+        [34, 46, 22, 28, 157, 231],
+    ),
     bright(
         "emerald bright",
-        with([0x4ee08a, 0x16b85a, 0x10883f, 0x0c6430, 0x00301a], 0x145a2e, 0xb8e6bd, 0xffffff,
-            [0x040805, 0xe2ece5, 0x708775, 0xacc2b2, 0x5c6e60]),
+        with(
+            [0x4ee08a, 0x16b85a, 0x10883f, 0x0c6430, 0x00301a],
+            0x145a2e,
+            0xb8e6bd,
+            0xffffff,
+            [0x040805, 0xe2ece5, 0x708775, 0xacc2b2, 0x5c6e60],
+        ),
     ),
-    classic("amber", [0xe0a43a, 0xf2c063, 0x3b2608, 0x8a5a14, 0xf0dcb4, 0x0b0a0a], [208, 214, 94, 130, 223, 232]),
+    classic(
+        "amber",
+        [0xe0a43a, 0xf2c063, 0x3b2608, 0x8a5a14, 0xf0dcb4, 0x0b0a0a],
+        [208, 214, 94, 130, 223, 232],
+    ),
     bright(
         "amber bright",
-        with([0xffb04e, 0xe8891a, 0xa8600f, 0x7d460b, 0x3a1f00], 0x5a3a14, 0xf0dcb4, 0x0b0a0a,
-            [0x080604, 0xece7e2, 0x877b70, 0xc4b8ac, 0x6e645c]),
+        with(
+            [0xffb04e, 0xe8891a, 0xa8600f, 0x7d460b, 0x3a1f00],
+            0x5a3a14,
+            0xf0dcb4,
+            0x0b0a0a,
+            [0x080604, 0xece7e2, 0x877b70, 0xc4b8ac, 0x6e645c],
+        ),
     ),
-    classic("amethyst", [0x9a4fd4, 0xc48aff, 0x260a3b, 0x5a248a, 0xdcc0f0, 0xffffff], [135, 171, 53, 91, 183, 231]),
+    classic(
+        "amethyst",
+        [0x9a4fd4, 0xc48aff, 0x260a3b, 0x5a248a, 0xdcc0f0, 0xffffff],
+        [135, 171, 53, 91, 183, 231],
+    ),
     bright(
         "amethyst bright",
-        with([0xc07cff, 0x9a3ee6, 0x6e24a8, 0x521a7d, 0x22063a], 0x3e145a, 0xdcc0f0, 0xffffff,
-            [0x070408, 0xe8e2ec, 0x7e7087, 0xb9acc4, 0x665c6e]),
+        with(
+            [0xc07cff, 0x9a3ee6, 0x6e24a8, 0x521a7d, 0x22063a],
+            0x3e145a,
+            0xdcc0f0,
+            0xffffff,
+            [0x070408, 0xe8e2ec, 0x7e7087, 0xb9acc4, 0x665c6e],
+        ),
     ),
-    classic("mono", [0xb5abac, 0xece6e6, 0x1e1b1c, 0x3d3638, 0xd0c8c9, 0x0b0a0a], [250, 255, 236, 240, 252, 232]),
+    classic(
+        "mono",
+        [0xb5abac, 0xece6e6, 0x1e1b1c, 0x3d3638, 0xd0c8c9, 0x0b0a0a],
+        [250, 255, 236, 240, 252, 232],
+    ),
     bright(
         "mono bright",
-        with([0xffffff, 0xc8c8c8, 0x909090, 0x686868, 0x262626], 0x3a3a3a, 0xd0d0d0, 0x0b0a0a,
-            [0x080808, 0xe8e8e8, 0x808080, 0xe0e0e0, 0x606060]),
+        with(
+            [0xffffff, 0xc8c8c8, 0x909090, 0x686868, 0x262626],
+            0x3a3a3a,
+            0xd0d0d0,
+            0x0b0a0a,
+            [0x080808, 0xe8e8e8, 0x808080, 0xe0e0e0, 0x606060],
+        ),
     ),
 ];
 

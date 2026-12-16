@@ -14,12 +14,13 @@ mod desktop;
 mod editor;
 mod engine;
 mod form;
+mod palette;
+mod pictures;
 mod select;
 mod session;
 #[cfg(feature = "agent")]
 mod sources;
 mod theme;
-mod palette;
 mod ui;
 mod util;
 
@@ -405,6 +406,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // Ask the terminal how it draws pictures (before reading any input).
+    app.pictures.detect(&app.cfg.server.images);
 
     let result = run(&mut terminal, &mut app);
     app.shutdown();

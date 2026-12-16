@@ -159,7 +159,11 @@ fn register() {
     if text.lines().any(|l| l.trim() == name) {
         return;
     }
-    let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+    let sep = if text.is_empty() || text.ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
     let _ = std::fs::write(&list, format!("{text}{sep}{name}\n"));
 }
 

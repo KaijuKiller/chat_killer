@@ -703,7 +703,9 @@ fn bottom_height(secs: &[Section]) -> u16 {
 
 /// The panel as a strip under the chat: AGENT | CONTEXT over CHANGES.
 fn draw_panel_bottom(f: &mut Frame, area: Rect, secs: &[Section]) {
-    let block = Block::new().borders(Borders::TOP).border_style(s(th().border));
+    let block = Block::new()
+        .borders(Borders::TOP)
+        .border_style(s(th().border));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let (left, right) = secs.split_at(1.min(secs.len()));
@@ -880,6 +882,7 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     let session = &app.sessions[app.current];
     if session.messages.is_empty() {
         app.chat_meta.clear();
+        app.chat_pictures.clear();
         app.selection = None;
         draw_welcome(f, app, area);
         return;
@@ -890,7 +893,21 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
         .as_ref()
         .filter(|g| g.session_id == session.id)
         .map(|g| g.msg_index);
-    let (lines, meta) = build_lines(session, width, &app.cfg.server.nick, streaming, app.tick);
+    let pics = Pics {
+        dir: app.images_dir(&session.id),
+        // the whole frame (picture, top, tab) fits in the chat
+        max_rows: area.height.saturating_sub(6),
+        pictures: &mut app.pictures,
+    };
+    let session = &app.sessions[app.current];
+    let (lines, meta, places) = build_lines(
+        session,
+        width,
+        &app.cfg.server.nick,
+        streaming,
+        app.tick,
+        Some(pics),
+    );
 
     let h = area.height as usize;
     let total = lines.len();
@@ -928,6 +945,31 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
             }
         }
     }
+    // Pictures go over their frames' empty rows, after the highlight.
+    let shown = Rect {
+        height: area.height - pad,
+        ..text_area
+    };
+    app.pictures.draw(f.buffer_mut(), shown, start, &places);
+    app.chat_pictures = places
+        .iter()
+        .filter_map(|p| {
+            let top = p.frame_line as i64 - start as i64;
+            let bottom = top + p.frame_h as i64;
+            let (top, bottom) = (top.max(0), bottom.min(shown.height as i64));
+            (top < bottom).then(|| {
+                (
+                    Rect::new(
+                        shown.x + p.frame_col,
+                        shown.y + top as u16,
+                        p.frame_w.min(shown.width.saturating_sub(p.frame_col)),
+                        (bottom - top) as u16,
+                    ),
+                    p.path.clone(),
+                )
+            })
+        })
+        .collect();
     app.chat_meta = meta;
     app.chat_view = crate::app::ChatView {
         start,
@@ -952,13 +994,27 @@ fn draw_chat(f: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
+/// What the chat needs to show attached images as pictures.
+struct Pics<'a> {
+    pictures: &'a mut crate::pictures::Pictures,
+    /// The chat's image folder.
+    dir: std::path::PathBuf,
+    /// The most rows a picture may take.
+    max_rows: u16,
+}
+
 fn build_lines(
     session: &Session,
     width: usize,
     user_nick: &str,
     streaming: Option<usize>,
     tick: usize,
-) -> (Vec<Line<'static>>, Vec<LineMeta>) {
+    mut pics: Option<Pics>,
+) -> (
+    Vec<Line<'static>>,
+    Vec<LineMeta>,
+    Vec<crate::pictures::Placement>,
+) {
     let narrow = width < 56;
     let nick_w = if narrow {
         0
@@ -975,6 +1031,7 @@ fn build_lines(
 
     let mut out = Vec::new();
     let mut metas = Vec::new();
+    let mut places = Vec::new();
     for (i, m) in session.messages.iter().enumerate() {
         let ts = Span::styled(format!("{} ", fmt_hm(m.ts)), s(nt().dim));
         let (prefix, text_style): (Vec<Span<'static>>, Style) = match m.role {
@@ -1050,14 +1107,35 @@ fn build_lines(
         let indent = if hanging { prefix_w } else { 2 };
         let avail = width.saturating_sub(indent).max(1);
 
+        // Images shown as pictures (in a frame under the text); the rest
+        // are named in a line above it.
+        let mut framed = Vec::new();
+        let mut labels = Vec::new();
+        for img in &m.images {
+            let frame = pics.as_mut().and_then(|p| {
+                let path = p.dir.join(&img.file);
+                let tab_w = (str_width(&img.name) + 2).min(avail.saturating_sub(6)) as u16;
+                p.pictures
+                    .frame(&path, tab_w, avail.saturating_sub(2) as u16, p.max_rows)
+                    .map(|fr| (path, fr))
+            });
+            match frame {
+                Some(f) => framed.push((img, f)),
+                None => labels.push(img.label()),
+            }
+        }
         let mut content = match m.role {
             Role::Tool => {
-                let mut labels: Vec<String> = m.images.iter().map(|i| i.label()).collect();
                 labels.push(tool_result_preview(&m.content));
                 labels.join("\n")
             }
             Role::Assistant => tool_call_display(&m.content),
-            _ => m.text_with_images(),
+            _ => {
+                if !m.content.is_empty() || labels.is_empty() {
+                    labels.push(m.content.clone());
+                }
+                labels.join("\n")
+            }
         };
         if streaming == Some(i) {
             content.push(if tick % 4 < 2 { '▌' } else { ' ' });
@@ -1077,7 +1155,12 @@ fn build_lines(
             first = false;
         }
         let mut in_code = false;
-        for para in content.split('\n') {
+        let paras: Vec<&str> = if content.is_empty() && !framed.is_empty() {
+            Vec::new()
+        } else {
+            content.split('\n').collect()
+        };
+        for para in paras {
             let fence = para.trim_start().starts_with("```");
             let style = if in_code || fence {
                 s(th().code)
@@ -1114,8 +1197,60 @@ fn build_lines(
                 out.push(Line::from(spans));
             }
         }
+        for (img, (path, fr)) in framed {
+            let meta = match pics.as_mut() {
+                Some(p) => crate::pictures::meta(p.pictures, &path, img.bytes),
+                None => String::new(),
+            };
+            let flines = crate::pictures::frame_lines(
+                &img.name,
+                &meta,
+                fr.inner,
+                fr.size.height,
+                avail,
+                s(th().border),
+                Style::new()
+                    .fg(nt().white)
+                    .bg(th().dark)
+                    .add_modifier(Modifier::BOLD),
+                s(nt().dim),
+            );
+            places.push(crate::pictures::Placement {
+                line: out.len() + 1,
+                col: (indent as u16) + 1 + (fr.inner - fr.size.width) / 2,
+                size: fr.size,
+                path,
+                frame_line: out.len(),
+                frame_col: indent as u16,
+                frame_w: fr.inner + 2,
+                frame_h: flines.len() as u16,
+            });
+            for fl in flines {
+                let lead = if first {
+                    prefix_text.clone()
+                } else {
+                    " ".repeat(indent)
+                };
+                let body: String = fl.spans.iter().map(|sp| sp.content.as_ref()).collect();
+                metas.push(LineMeta {
+                    text: format!("{lead}{body}"),
+                    content_col: if first { prefix_w } else { indent },
+                    join: Join::NewLine,
+                    msg: i,
+                    first,
+                });
+                let mut spans = if first {
+                    prefix.clone()
+                } else {
+                    vec![Span::raw(" ".repeat(indent))]
+                };
+                first = false;
+                spans.extend(fl.spans);
+                out.push(Line::from(spans));
+            }
+        }
     }
-    (out, metas)
+    (out, metas, places)
 }
 
 /// Lines of a tool result shown in the chat (the model gets all of it).
@@ -2103,6 +2238,7 @@ fn draw_help(f: &mut Frame, scroll: u16, area: Rect) {
                 ("/summary [clear]", "show / remove this chat's summary"),
                 ("/nick <name>", "change your nick"),
                 ("/theme [name]", "list or switch colour themes"),
+                ("/images", "how this terminal shows images"),
                 ("/quit", "exit (the model is unloaded)"),
             ],
         ),

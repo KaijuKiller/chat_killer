@@ -685,6 +685,18 @@ pub fn settings_fields(s: &ServerSettings, gpus: &[GpuInfo], locked: bool) -> Ve
             Kind::Int { min: 50, max: 95 },
             "With Summarise: how much of the context window the chat may fill before older messages are summarised. The rest is kept for the reply.",
         ),
+        Field::new(
+            "images",
+            "Images in the chat",
+            &s.images,
+            Kind::Choice(
+                crate::pictures::MODES
+                    .iter()
+                    .map(|m| (m.to_string(), crate::pictures::mode_label(m).to_string()))
+                    .collect(),
+            ),
+            "Pictures: real images in Ghostty, kitty, WezTerm, foot and other terminals that can draw them, block previews elsewhere. Click a picture to open it. /images says what this terminal does.",
+        ),
     ];
     if cfg!(feature = "agent") {
         fields.push(Field::new(
@@ -765,5 +777,9 @@ pub fn settings_from(f: &Form) -> ServerSettings {
             _ => "trim".into(),
         },
         summarise_at: (f.int("summarise_at").clamp(50, 95)) as u64,
+        images: match f.get("images") {
+            m @ ("blocks" | "off") => m.into(),
+            _ => "auto".into(),
+        },
     }
 }

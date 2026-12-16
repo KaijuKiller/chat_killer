@@ -88,6 +88,9 @@ pub struct ServerSettings {
     /// "summarise": summarise once the chat fills this much (percent) of
     /// the room in the context window.
     pub summarise_at: u64,
+    /// How attached images are shown in the chat: "auto" (pictures, as
+    /// well as the terminal can draw them), "blocks" or "off" (names only).
+    pub images: String,
 }
 
 /// The ways of handling a full context window.
@@ -120,6 +123,7 @@ impl Default for ServerSettings {
             search_url: SEARCH_URL.into(),
             context_mode: "trim".into(),
             summarise_at: 80,
+            images: "auto".into(),
         }
     }
 }
