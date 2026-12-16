@@ -271,6 +271,21 @@ fn backend() -> Result<&'static LlamaBackend, String> {
         .map_err(|e| format!("the llama.cpp engine failed to start: {e}"))
 }
 
+/// Whether the start-up check for GPUs has finished.
+static INIT_DONE: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// Wait (at most `limit`) for the start-up check for GPUs to finish. The
+/// program must not exit while it runs: llama.cpp's device list would be
+/// torn down under it.
+pub fn wait_init(limit: std::time::Duration) {
+    let (lock, cvar) = &INIT_DONE;
+    let Ok(done) = lock.lock() else {
+        return;
+    };
+    let _ = cvar.wait_timeout_while(done, limit, |d| !*d);
+}
+
 impl Engine {
     /// Start the engine: initialise llama.cpp in the background and report
     /// the GPUs it finds.
@@ -285,6 +300,11 @@ impl Engine {
                     Vec::new()
                 };
                 let _ = ev.send(BackendEvent::Devices(gpus));
+                let (lock, cvar) = &INIT_DONE;
+                if let Ok(mut done) = lock.lock() {
+                    *done = true;
+                }
+                cvar.notify_all();
             });
         Self {
             events,

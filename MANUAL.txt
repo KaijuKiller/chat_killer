@@ -880,9 +880,11 @@ and the next older messages are summarised together into a new one.
     must fit in the context window itself.
   * Writing a summary takes about as long as a reply of a few hundred
     words. Thinking is turned off for it.
-  * In agent chats, your first request is always sent word for word next
-    to the summary, with the list of files the agent changed, so the
-    agent can't lose track of its task.
+  * In agent chats, the summary lists the steps the agent already took
+    (files read and changed, commands run, and their results) and what
+    is left to do, so it doesn't start over. Your first request and your
+    latest message are sent word for word next to it, with the list of
+    files the agent changed, so the agent can't lose track of its task.
   * In multiplayer chats, the model whose turn it is writes the summary.
   * Small models write rougher summaries. If the model starts to forget
     things, /summary shows what it remembers.
@@ -1549,7 +1551,7 @@ CHAT
 
   Agent chats (chat_killer-agent only, section 22):
   /agent [<folder> | off]    Make this an agent chat with that workspace.
-  /steps <1-100>             Tool steps the agent may take per message.
+  /steps <1-500>             Tool steps the agent may take per message.
   /permissions ask | auto    Ask before every tool call, or not.
   /search [words]            Open a web search in your own browser.
   /skip                      Skip the agent's request for a source.
@@ -2507,7 +2509,7 @@ STARTING AN AGENT CHAT
     /search [words]     open a web search in your browser
     /skip               answer "no" to the agent's request for a source
     /sandbox on|off     run commands sandboxed (default) or not
-    /steps <1-100>      tool steps allowed per message (default 20)
+    /steps <1-500>      tool steps allowed per message (default 20)
     /permissions ask    ask before every tool call, reading included
     /permissions auto   let the read-only tools run without asking
                         (default; changes and commands always ask)
@@ -2539,6 +2541,12 @@ WHAT YOU SEE
 
   When the agent reaches its step limit, it stops and says so. Reply
   (e.g. "continue") to let it carry on, or raise the limit with /steps.
+
+  The agent also stops if it goes round in circles: when it makes the
+  same tool call a third time after getting the same result twice (for
+  example reading the same file again and again). A call whose result
+  changes, such as running the tests again after an edit, doesn't count.
+  Reply to tell it what to do next.
 
 THE AGENT PANEL
 
