@@ -2,7 +2,7 @@
 # packaging/build-release.sh (chat_killer-<ver>-<arch>-files.tar.gz).
 
 pkgname=chat_killer
-pkgver=0.6.9
+pkgver=0.7.0
 pkgrel=1
 pkgdesc='IRC-style terminal chat client for local LLMs with a built-in llama.cpp engine (prebuilt; all CPUs + Vulkan)'
 arch=('x86_64' 'aarch64')
@@ -20,8 +20,8 @@ optdepends=(
 options=('!strip' '!debug')
 source_x86_64=("chat_killer-$pkgver-x86_64-files.tar.gz::$url/releases/download/v$pkgver/chat_killer-$pkgver-x86_64-files.tar.gz")
 source_aarch64=("chat_killer-$pkgver-aarch64-files.tar.gz::$url/releases/download/v$pkgver/chat_killer-$pkgver-aarch64-files.tar.gz")
-sha256sums_x86_64=('65ab23ce3d6e04ec539e5bcaffa9f3d21ac00fc4dd31e6f5be3185c076309cfc')
-sha256sums_aarch64=('a141bcb786b167fe4dc01c0d85a54ebeaa8dd0d37315ef2ffd87825be76ea979')
+sha256sums_x86_64=('17fc6a2c3d159af2b696b292d4fe4d26860ca8dcc73d9732b3e5eb3607779c05')
+sha256sums_aarch64=('441d18b4c147304a8a3ecf72635df2298d823076da3984cfd463b6aa866257a0')
 
 package() {
   cd "chat_killer-$pkgver-$CARCH"

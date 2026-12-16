@@ -36,6 +36,11 @@ report anything that looks wrong.
 - **Drag and drop or paste a `.gguf` file** into the terminal to load it. Typing the path
   and pressing Enter, `/load <path>` and `chat_killer model.gguf` also work. Quoted paths,
   backslash-escaped paths and `file://` URIs are all handled.
+- **Images for vision models.** Drop an image on the window (or `/image <file>`) and it goes
+  with your next message. GGUF vision models (Gemma 3, Qwen-VL, Mistral Small 3.1, LLaVA, ...)
+  load their vision projector (the `mmproj` file next to the model) automatically. Ollama
+  vision models get the images too. In agent chats, such a model can look at images in the
+  workspace with a `view_image` tool. PNG, JPEG, GIF and BMP files work.
 - **Ollama**: browse local models (F4), pull new ones with a progress bar, and chat. If an
   Ollama server is already running, chat_killer uses it and never stops it. If none is
   running but Ollama is installed, chat_killer starts a private one on a free port and
@@ -55,7 +60,7 @@ report anything that looks wrong.
 - **A parameter menu opens every time you load a model.** Values are saved per model and
   filled in on the next load. The menu covers nickname, system prompt, temperature, top-p,
   top-k, min-p, repeat penalty, max tokens, seed, context size, GPU layers, threads,
-  thinking and KV cache.
+  thinking, KV cache and vision projector.
 - **Thinking control** for reasoning models (Qwen 3/4, DeepSeek R1, gpt-oss, ...): model default,
   off, low, medium, high or max, passed to the model's own chat template. A level the model
   doesn't have uses its nearest one.
@@ -125,7 +130,7 @@ files in a folder you choose, and keeps going until the job is done. In a chat, 
 
   ![The agent panel right of an agent chat: workspace, context use and the changed files](docs/screenshots/agent-panel.png)
 - **Installs next to chat_killer**, with its own single file and pacman package
-  (`chat_killer-agent-0.6.9-1-x86_64.pkg.tar.zst`). Both share your settings, models and chats;
+  (`chat_killer-agent-0.7.0-1-x86_64.pkg.tar.zst`). Both share your settings, models and chats;
   agent chats are marked `%`. The normal chat_killer contains no agent code at all.
 - **Works best with tool-trained models** (Qwen, Llama 3.1+, Mistral, Hermes) and a context of
   16384+ tokens. See MANUAL.txt section 22.
@@ -144,18 +149,18 @@ quietly runs on the CPU. Everything is inside the download, so it all works offl
 
 **Single file**, which runs anywhere and needs no installation:
 ```bash
-chmod +x chat_killer-0.6.9-x86_64
-./chat_killer-0.6.9-x86_64
+chmod +x chat_killer-0.7.0-x86_64
+./chat_killer-0.7.0-x86_64
 ```
 On first run it unpacks itself (about 60 MB) into `~/.cache/chat_killer/<version>/`, which
 takes about a second. Later runs start instantly. To run it as `chat_killer`, copy it somewhere
-on your PATH, e.g. `install -m755 chat_killer-0.6.9-x86_64 ~/.local/bin/chat_killer`.
+on your PATH, e.g. `install -m755 chat_killer-0.7.0-x86_64 ~/.local/bin/chat_killer`.
 To add it to your applications menu (it opens in your terminal), run it once with
 `--install-desktop`; `--uninstall-desktop` takes it out again.
 
 **Arch Linux package**, installed with pacman:
 ```bash
-sudo pacman -U chat_killer-0.6.9-1-x86_64.pkg.tar.zst      # or ...-aarch64.pkg.tar.zst
+sudo pacman -U chat_killer-0.7.0-1-x86_64.pkg.tar.zst      # or ...-aarch64.pkg.tar.zst
 ```
 It installs into `/usr/lib/chat_killer/` (plus `/usr/bin/chat_killer`, the docs and an
 applications menu entry), with
@@ -226,7 +231,7 @@ Six colour themes, switched in Settings (F2) or with `/theme`:
 | Ctrl+Q | quit |
 
 Commands: `/load /ollama /pull /unload /reload /params /settings /system /name /theme /gpu
-/invite /kick /party /rounds /retry /new /rename /delete /clear /export /copy /nick /quit`
+/invite /kick /party /rounds /retry /new /rename /delete /clear /export /image /copy /nick /quit`
 (`//text` sends a literal `/text`). Start a message with `@Name` in a multiplayer chat to talk
 to one member.
 
@@ -234,7 +239,7 @@ to one member.
 Everything is stored in `$CHAT_KILLER_HOME`. If that is unset, it uses
 `$XDG_DATA_HOME/chat_killer`, then `~/.local/share/chat_killer` (`%APPDATA%\chat_killer`
 on Windows): `config.json` (settings, theme and saved model parameters), `sessions/*.json`,
-`logs/*.log`, `engine.log` (llama.cpp's output) and `ollama.log` (only if a private Ollama
+`logs/*.log`, `images/` (copies of attached images, per chat), `engine.log` (llama.cpp's output) and `ollama.log` (only if a private Ollama
 was started). The single-file version also unpacks itself into `~/.cache/chat_killer/`
 (or `$CHAT_KILLER_CACHE_DIR`) and removes older versions from there automatically.
 

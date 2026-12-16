@@ -395,6 +395,63 @@ pub fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// A path typed by the user, with a leading `~` meaning the home folder.
+pub fn expand_tilde(s: &str) -> PathBuf {
+    match (
+        s.strip_prefix("~/")
+            .or(if s == "~" { Some("") } else { None }),
+        home_dir(),
+    ) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(s),
+    }
+}
+
+/// A 128-bit hash of some bytes, as 32 hex digits, the same in every build
+/// (to tell files apart; not for security).
+pub fn content_hash(data: &[u8]) -> String {
+    // Two FNV-1a hashes with different starting points.
+    let fnv = |mut h: u64| {
+        for &b in data {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^ data.len() as u64
+    };
+    format!(
+        "{:016x}{:016x}",
+        fnv(0xcbf2_9ce4_8422_2325),
+        fnv(0x6c62_272e_07bb_0142)
+    )
+}
+
+/// The kind of image file these bytes are, by their signature: the image
+/// formats chat_killer passes to vision models (its file extension).
+pub fn image_kind(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("png")
+    } else if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some("gif")
+    } else if data.len() > 26 && data.starts_with(b"BM") {
+        Some("bmp")
+    } else {
+        None
+    }
+}
+
+/// Why an image file can't be used, if it can't.
+pub fn image_problem(data: &[u8]) -> Option<&'static str> {
+    if image_kind(data).is_some() {
+        None
+    } else if data.len() > 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("WebP images aren't supported — convert it to PNG or JPEG")
+    } else {
+        Some("it isn't a PNG, JPEG, GIF or BMP image")
+    }
+}
+
 pub fn is_gguf(p: &Path) -> bool {
     p.extension()
         .and_then(|e| e.to_str())
@@ -410,6 +467,19 @@ pub fn parse_dropped_gguf(input: &str) -> Option<Vec<PathBuf>> {
 /// If the pasted/dropped text consists only of paths to existing files or
 /// folders, return them.
 #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+/// Dropped or pasted image files (by their extension).
+pub fn parse_dropped_images(input: &str) -> Option<Vec<PathBuf>> {
+    parse_dropped(input, |p| p.is_file() && is_image_name(p))
+}
+
+pub fn is_image_name(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["png", "jpg", "jpeg", "gif", "bmp", "webp"]
+            .iter()
+            .any(|x| e.eq_ignore_ascii_case(x))
+    })
+}
+
 pub fn parse_dropped_paths(input: &str) -> Option<Vec<PathBuf>> {
     parse_dropped(input, |p| p.exists())
 }

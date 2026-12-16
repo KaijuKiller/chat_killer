@@ -1026,9 +1026,13 @@ fn build_lines(
         let avail = width.saturating_sub(indent).max(1);
 
         let mut content = match m.role {
-            Role::Tool => tool_result_preview(&m.content),
+            Role::Tool => {
+                let mut labels: Vec<String> = m.images.iter().map(|i| i.label()).collect();
+                labels.push(tool_result_preview(&m.content));
+                labels.join("\n")
+            }
             Role::Assistant => tool_call_display(&m.content),
-            _ => m.content.clone(),
+            _ => m.text_with_images(),
         };
         if streaming == Some(i) {
             content.push(if tick % 4 < 2 { '▌' } else { ' ' });
@@ -1371,10 +1375,16 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
     app.hit.input = area;
     let focused = app.focus == Focus::Input && app.modal.is_none();
+    let waiting = app.attachments.get(&app.cur().id).map_or(0, Vec::len);
     let prompt = format!(
-        "[{}{}] ",
+        "[{}{}{}] ",
         app.cur().marker(),
-        truncate(&app.cur().name, (area.width / 4) as usize)
+        truncate(&app.cur().name, (area.width / 4) as usize),
+        match waiting {
+            0 => String::new(),
+            1 => " +1 image".to_string(),
+            n => format!(" +{n} images"),
+        }
     );
     let pw = str_width(&prompt) as u16;
     let mut spans = vec![Span::styled(
@@ -1385,7 +1395,14 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
     let (text, cx) = app.input.view(field_w);
     if app.input.is_empty() && focused {
         spans.push(Span::styled(
-            truncate("type a message · /help · drop a .gguf file", field_w),
+            truncate(
+                if waiting > 0 {
+                    "type a message to go with the image, or just press Enter"
+                } else {
+                    "type a message · /help · drop a .gguf file or an image"
+                },
+                field_w,
+            ),
             s(nt().line),
         ));
     } else {
@@ -2045,6 +2062,10 @@ fn draw_help(f: &mut Frame, scroll: u16, area: Rect) {
                 ("/move <N>", "make this session number N"),
                 ("/delete  /clear", "delete / clear the session"),
                 ("/export", "write an IRC-style .log file"),
+                (
+                    "/image <file>  /image clear",
+                    "attach an image (or drop one) to your next message",
+                ),
                 (
                     "/deps [folder]",
                     "check dependencies against imported advisories",

@@ -37,6 +37,13 @@ pub const TOOL_OPEN: &str = "<tool_call>";
 pub const TOOL_CLOSE: &str = "</tool_call>";
 /// The tool that asks the user for a source.
 pub const ASK_USER: &str = "ask_user";
+/// The tool that shows the model an image (offered to models that see images).
+pub const VIEW_IMAGE: &str = "view_image";
+/// Starts a view_image result: the image's full path follows on that line.
+/// The app replaces it with the image itself.
+pub const IMAGE_MARK: &str = "\u{1}image:";
+/// Largest image file view_image shows.
+const MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 /// Longest tool result passed back to the model, in characters.
 pub const MAX_OUTPUT: usize = 8000;
 /// Folders skipped when searching (build output, VCS data, caches).
@@ -153,6 +160,16 @@ pub const TOOLS: &[ToolSpec] = &[
                 description: "Folder to look in, relative to the workspace. Default: everything.",
             },
         ],
+    },
+    ToolSpec {
+        name: VIEW_IMAGE,
+        description: "Look at an image file (PNG, JPEG, GIF or BMP): you see the picture itself.",
+        params: &[Param {
+            name: "path",
+            kind: PKind::Str,
+            required: true,
+            description: "Image file, relative to the workspace.",
+        }],
     },
     ToolSpec {
         name: "file_info",
@@ -313,8 +330,12 @@ pub fn system_prompt(
     extra: &str,
     mode: AgentMode,
     sandbox: bool,
+    vision: bool,
 ) -> String {
-    let tools: Vec<String> = tools_for(mode).map(|t| schema(t).to_string()).collect();
+    let tools: Vec<String> = tools_for(mode)
+        .filter(|t| vision || t.name != VIEW_IMAGE)
+        .map(|t| schema(t).to_string())
+        .collect();
     let can = match mode {
         AgentMode::Read => "look at files in the user's workspace folder",
         AgentMode::Edit => "look at, create and change files in the user's workspace folder",
@@ -649,6 +670,7 @@ pub fn run(call: &ToolCall, workspace: &Path, sources: &Path) -> Result<String, 
         "search" => search(ws, arg_str(call, "text").unwrap_or(""), path),
         "find_files" => find_files(ws, arg_str(call, "pattern").unwrap_or("*"), path),
         "file_info" => file_info(ws, path),
+        VIEW_IMAGE => view_image(ws, path),
         // Changes, commands and questions go through the app.
         other if is_write(other) || is_command(other) || other == ASK_USER => {
             Err(format!("{other} must be approved first"))
@@ -712,12 +734,50 @@ fn is_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8192).any(|b| *b == 0)
 }
 
+/// Check an image for view_image; the app attaches it to the result.
+fn view_image(ws: &Root, rel: Option<&str>) -> Result<String, String> {
+    if rel.is_none_or(|r| r.trim().is_empty()) {
+        return Err("view_image needs the path of an image file".into());
+    }
+    let path = ws.resolve(rel)?;
+    if path.is_dir() {
+        return Err(format!("{} is a folder — use list_dir", ws.shown(&path)));
+    }
+    let size = fs::metadata(&path)
+        .map_err(|e| format!("cannot read {}: {e}", ws.shown(&path)))?
+        .len();
+    if size > MAX_IMAGE_BYTES {
+        return Err(format!(
+            "{} is too big to look at ({})",
+            ws.shown(&path),
+            crate::util::human_bytes(size)
+        ));
+    }
+    let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", ws.shown(&path)))?;
+    if let Some(why) = crate::util::image_problem(&bytes) {
+        return Err(format!("cannot show {}: {why}", ws.shown(&path)));
+    }
+    Ok(format!(
+        "{IMAGE_MARK}{}\n{} ({}) — the image is attached.",
+        path.display(),
+        ws.shown(&path),
+        crate::util::human_bytes(size)
+    ))
+}
+
 fn read_file(ws: &Root, rel: Option<&str>, start: i64, max: i64) -> Result<String, String> {
     let path = ws.resolve(rel)?;
     if path.is_dir() {
         return Err(format!("{} is a folder — use list_dir", ws.shown(&path)));
     }
     let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", ws.shown(&path)))?;
+    if crate::util::image_kind(&bytes).is_some() {
+        return Err(format!(
+            "{} is an image ({}), not text — view_image shows it to models that can see images",
+            ws.shown(&path),
+            crate::util::human_bytes(bytes.len() as u64)
+        ));
+    }
     if is_binary(&bytes) {
         return Err(format!(
             "{} is a binary file ({}), not text",
@@ -1977,6 +2037,33 @@ mod tests {
                 .unwrap()
                 .contains("3 lines")
         );
+        // view_image: an image in the workspace, for the app to attach.
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(100, 0);
+        fs::write(d.join("shot.png"), &png).unwrap();
+        let out = call(VIEW_IMAGE, json!({"path": "shot.png"})).unwrap();
+        let (mark, text) = out.split_once('\n').unwrap();
+        assert_eq!(
+            mark.strip_prefix(IMAGE_MARK).map(PathBuf::from),
+            Some(d.canonicalize().unwrap().join("shot.png"))
+        );
+        assert!(text.starts_with("shot.png (100 B)"));
+        assert!(
+            call("read_file", json!({"path": "shot.png"}))
+                .unwrap_err()
+                .contains("is an image")
+        );
+        assert!(
+            call(VIEW_IMAGE, json!({"path": "blob.bin"}))
+                .unwrap_err()
+                .contains("isn't a PNG")
+        );
+        assert!(
+            call(VIEW_IMAGE, json!({"path": "/etc/hostname"}))
+                .unwrap_err()
+                .contains("outside the workspace")
+        );
+        assert!(call(VIEW_IMAGE, json!({})).is_err());
         let _ = fs::remove_dir_all(&d);
     }
 
@@ -2016,10 +2103,21 @@ mod tests {
         assert!(parse_call(cmd, AgentMode::Edit).unwrap().is_err());
         assert!(parse_call(cmd, AgentMode::Full).unwrap().is_ok());
         assert!(
-            !system_prompt("m", Path::new("/w"), "", AgentMode::Read, true).contains("write_file")
+            !system_prompt("m", Path::new("/w"), "", AgentMode::Read, true, false)
+                .contains("write_file")
         );
         assert!(
-            system_prompt("m", Path::new("/w"), "", AgentMode::Full, true).contains("run_command")
+            system_prompt("m", Path::new("/w"), "", AgentMode::Full, true, false)
+                .contains("run_command")
+        );
+        // Only models that see images are offered view_image.
+        assert!(
+            !system_prompt("m", Path::new("/w"), "", AgentMode::Read, true, false)
+                .contains(VIEW_IMAGE)
+        );
+        assert!(
+            system_prompt("m", Path::new("/w"), "", AgentMode::Read, true, true)
+                .contains(VIEW_IMAGE)
         );
         // run() refuses to change files or run commands without approval
         let c = ToolCall {

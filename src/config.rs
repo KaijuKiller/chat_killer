@@ -149,6 +149,9 @@ pub struct ModelParams {
     pub thinking: String,
     /// Element type of the context's key/value cache: "f16", "q8_0" or "q4_0".
     pub kv_cache: String,
+    /// The vision projector (mmproj GGUF) that lets the model see images:
+    /// "" = look for one next to the model, "none", or a file.
+    pub mmproj: String,
     /// This model's measured bytes of text per token, for fitting chats in
     /// the context window (0 = not measured yet). Kept in
     /// `Config::token_ratio`, not with the parameters.
@@ -159,11 +162,17 @@ pub struct ModelParams {
     /// lengths, and for continuing a reply; not saved with the parameters.
     #[serde(skip)]
     pub reply_room: usize,
+    /// Tokens an image takes up for this model (0 = not measured yet). Kept
+    /// in `Config::image_tokens`, not with the parameters.
+    #[serde(skip)]
+    pub image_tokens: usize,
 }
 
 /// Bytes per token assumed before a model has been measured (cautious for
 /// English text and code).
 pub const DEFAULT_BYTES_PER_TOKEN: f64 = 3.0;
+/// Tokens an image is assumed to take before a model has been measured.
+pub const DEFAULT_IMAGE_TOKENS: usize = 1024;
 
 impl ModelParams {
     /// The bytes-per-token ratio to budget with.
@@ -172,6 +181,15 @@ impl ModelParams {
             self.bytes_per_token
         } else {
             DEFAULT_BYTES_PER_TOKEN
+        }
+    }
+
+    /// The tokens to budget for one image.
+    pub fn image_cost(&self) -> usize {
+        if self.image_tokens > 0 {
+            self.image_tokens
+        } else {
+            DEFAULT_IMAGE_TOKENS
         }
     }
 }
@@ -198,8 +216,10 @@ impl Default for ModelParams {
             threads: 0,
             thinking: String::new(),
             kv_cache: "f16".into(),
+            mmproj: String::new(),
             bytes_per_token: 0.0,
             reply_room: 0,
+            image_tokens: 0,
         }
     }
 }
@@ -211,6 +231,7 @@ impl ModelParams {
             || self.gpu_layers != other.gpu_layers
             || self.threads != other.threads
             || self.kv_cache != other.kv_cache
+            || self.mmproj != other.mmproj
     }
 }
 
@@ -240,6 +261,9 @@ pub struct Config {
     /// model key): a running estimate that follows long replies quickly.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub reply_tokens: BTreeMap<String, u64>,
+    /// Tokens an image takes up for each model (by model key), measured.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub image_tokens: BTreeMap<String, u64>,
 }
 
 impl Config {
@@ -276,7 +300,14 @@ impl Config {
             .reply_tokens
             .get(&key)
             .map_or(0, |&n| ((n as usize).saturating_mul(5) / 4).min(ctx / 2));
+        p.image_tokens = self.image_tokens.get(&key).map_or(0, |&n| n as usize);
         p
+    }
+
+    /// Record how many tokens an image took for a model (an average over a
+    /// request's images). Returns whether it changed.
+    pub fn note_image_tokens(&mut self, source: &ModelSource, per_image: u64) -> bool {
+        per_image > 0 && self.image_tokens.insert(source.key(), per_image) != Some(per_image)
     }
 
     /// Fold the length of a reply (in tokens, thinking included) into the

@@ -5,7 +5,7 @@
                      An IRC-style terminal chat client for
                         local large language models
 
-                              User Manual  -  v0.6.9
+                              User Manual  -  v0.7.0
 
 ================================================================================
 
@@ -41,6 +41,7 @@ CONTENTS
   21.  Quick Reference Card
   22.  Agent Chats (chat_killer-agent)
   23.  Checking a Project's Dependencies (/deps)
+  24.  Images and Vision Models
 
 
 ================================================================================
@@ -167,8 +168,8 @@ WHICH DOWNLOAD?
   Each comes in two forms with exactly the same contents. Use whichever
   you like:
 
-    chat_killer-0.6.9-x86_64                  the single-file version
-    chat_killer-0.6.9-1-x86_64.pkg.tar.zst    the Arch Linux package
+    chat_killer-0.7.0-x86_64                  the single-file version
+    chat_killer-0.7.0-1-x86_64.pkg.tar.zst    the Arch Linux package
 
 WHAT'S INSIDE
 
@@ -188,13 +189,13 @@ WHAT'S INSIDE
 
 OPTION A: THE SINGLE FILE
 
-    chmod +x chat_killer-0.6.9-x86_64
-    ./chat_killer-0.6.9-x86_64
+    chmod +x chat_killer-0.7.0-x86_64
+    ./chat_killer-0.7.0-x86_64
 
   That's all. To run it as "chat_killer" from anywhere, copy it into a
   folder on your PATH:
 
-    install -m755 chat_killer-0.6.9-x86_64 ~/.local/bin/chat_killer
+    install -m755 chat_killer-0.7.0-x86_64 ~/.local/bin/chat_killer
 
   How it works: the file is a small launcher with the real program and
   its libraries packed inside. On the first run of each version it
@@ -213,7 +214,7 @@ OPTION A: THE SINGLE FILE
 
   To start it from your applications menu, run once:
 
-    ./chat_killer-0.6.9-x86_64 --install-desktop
+    ./chat_killer-0.7.0-x86_64 --install-desktop
 
   This adds a menu entry and icon for you only, in
   ~/.local/share/applications and ~/.local/share/icons, pointing at the
@@ -223,7 +224,7 @@ OPTION A: THE SINGLE FILE
 
 OPTION B: THE ARCH LINUX PACKAGE
 
-    sudo pacman -U chat_killer-0.6.9-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-0.7.0-1-x86_64.pkg.tar.zst
 
   This installs (and pacman tracks):
 
@@ -918,6 +919,12 @@ on:
 Setting Thinking (F3) to low or off is the surest way to avoid this; it
 also makes replies start much sooner.
 
+IMAGES
+
+A model that can see images (a "vision" model, with its vision projector
+file) is shown the images you attach: drop an image file on the window,
+or type /image <file>. It goes with your next message. See section 24.
+
 Two consecutive messages from the same side (for example, two of your
 messages in a row after a failed reply) are joined into one. The
 conversation sent to the model always starts with one of your messages.
@@ -1342,6 +1349,15 @@ loaded; changing it on a loaded model reloads it automatically.
                                                  Built-in engine only.
                                                  [reload]
 
+  Vision           (empty)    empty, none, or    The vision projector
+  projector                   a file             (mmproj .gguf) that lets
+                                                 the model see images.
+                                                 Empty: one found next to
+                                                 the model is used; none:
+                                                 no images. Built-in
+                                                 engine only (section 24).
+                                                 [reload]
+
 THINKING
   Thinking models (Qwen 3 and 4, DeepSeek R1, gpt-oss, ...) reason before
   they answer; the status bar says "thinking" meanwhile, and the
@@ -1384,6 +1400,7 @@ How the values map to each backend:
   CPU threads      threads (if > 0)               num_thread (only if > 0)
   Thinking         chat template settings         think: false (off only)
   KV cache         cache element type             (not passed)
+  Vision projector the mmproj file loaded with it  (not passed)
 
 "If" / "only if" means that when the value is at its "default" setting,
 it is not applied, so the engine or Ollama uses its own default. With a
@@ -1513,6 +1530,10 @@ SESSIONS
   /clear                     Delete all messages in the current session
                              (asks first).
   /export | log              Save the session as a .log text file.
+  /image <file>... | img     Attach images to your next message (or
+                             drop them on the window). /image lists
+                             the waiting ones; /image clear drops them.
+                             See section 24.
   /compact                   Summarise the older messages now
                              (with Settings -> When a chat is full ->
                              summarise).
@@ -1755,6 +1776,10 @@ CONTENTS
       Output of the private Ollama server, if chat_killer started one
       (section 6.2). Started fresh each time that server starts.
 
+  images/<chat id>/
+      Copies of the images attached in a chat (section 24), named by
+      their content. Deleted with the chat.
+
   advisories/<ecosystem>.json
       Security advisories you imported with /deps import (section 23),
       one file per ecosystem. Safe to delete; /deps clear does the same.
@@ -1900,7 +1925,7 @@ STOPPING A REPLY
     The model is newer than the llama.cpp built into your chat_killer:
     either its architecture or the way its tokenizer splits text. The
     version "chat_killer --version" shows which llama.cpp it has, e.g.
-    "chat_killer 0.6.9 (llama.cpp 8b8de44)". Brand-new model families
+    "chat_killer 0.7.0 (llama.cpp 8b8de44)". Brand-new model families
     need a chat_killer built with a newer llama.cpp; until then, run the
     model through Ollama if Ollama already supports it. (0.4.1 added
     Inkling 2; 0.6.4 added Qwen 4.)
@@ -2100,6 +2125,9 @@ Everything is broken and I want a fresh start
     ordinary text, without such markers, show it in the reply.
   * Only basic Markdown formatting: code fences are coloured, but bold,
     headings and tables are shown as plain text.
+  * Images: PNG, JPEG, GIF (first frame) and BMP files of up to 20 MB.
+    WebP, video and audio aren't supported. The picture itself isn't
+    shown in the terminal, only its name and size (section 24).
   * Drag and drop depends on your terminal pasting the file's path.
   * Text highlighting works in the chat area only, not in dialogs or the
     input line. To copy from the input line, use your terminal's own
@@ -2126,6 +2154,7 @@ Everything is broken and I want a fresh start
   COPY MENU              right-click in the chat (F2: Copy on select)
   COPY LAST REPLY        Ctrl+Y, /copy  COPY SESSION   /copy all
   EXPORT LOG             /export        UNLOAD         /unload
+  ATTACH AN IMAGE        drop it on the window, /image <file>  (section 24)
   THEME                  F2, /theme     LIST THEMES    /theme
   QUIT                   Ctrl+Q, /quit  (Ctrl+C with nothing highlighted)
   CHECK INSTALL          chat_killer --selftest model.gguf
@@ -2175,6 +2204,8 @@ MODES: WHAT THE AGENT MAY DO
                        (case-insensitive)
           find_files   find files by name, e.g. "*.rs" or "*config*"
           file_info    size, type, last change, line count
+          view_image   look at an image file (only offered to a model
+                       that can see images, section 24)
           ask_user     ask YOU to look something up (see ASKING YOU
                        FOR SOURCES)
     edit  write_file   create a file, or replace a whole file
@@ -2387,13 +2418,13 @@ INSTALLING
 
   It comes as its own files, next to the normal ones:
 
-    chat_killer-agent-0.6.9-x86_64                  single file
-    chat_killer-agent-0.6.9-1-x86_64.pkg.tar.zst    Arch package
+    chat_killer-agent-0.7.0-x86_64                  single file
+    chat_killer-agent-0.7.0-1-x86_64.pkg.tar.zst    Arch package
 
   (and the same for aarch64). Install exactly like chat_killer
   (section 3), e.g.
 
-    sudo pacman -U chat_killer-agent-0.6.9-1-x86_64.pkg.tar.zst
+    sudo pacman -U chat_killer-agent-0.7.0-1-x86_64.pkg.tar.zst
 
   and start it with:  chat_killer-agent
 
@@ -2716,6 +2747,101 @@ WHAT IT DOESN'T DO
     advisory's id (search for it in your browser) has the details.
   * It doesn't fix anything. To update a package, use the project's own
     tool, e.g. "cargo update -p serde_json" or "npm update lodash".
+
+================================================================================
+ 24. IMAGES AND VISION MODELS
+================================================================================
+
+A vision model can look at pictures: a screenshot, a photo, a chart, a
+scanned page. chat_killer shows it the images you attach to a message.
+Everything stays on your computer, as with the rest of the chat.
+
+WHAT YOU NEED
+
+A model that has been trained to see images: for example Gemma 3,
+Qwen2.5-VL, Qwen3-VL, Mistral Small 3.1, LLaVA, MiniCPM-V, InternVL or
+Llama 4. A model's download page says whether it has vision. For a GGUF model, the part that sees
+images is a separate file, its "vision projector", whose name usually
+contains "mmproj", e.g.
+
+    gemma-3-12b-it-Q4_K_M.gguf          the model
+    mmproj-gemma-3-12b-it-f16.gguf      its vision projector
+
+Download it from the same place as the model and put it in the same
+folder. chat_killer finds it there: when the model has loaded, it says
+
+    -!- It can see images (mmproj-gemma-3-12b-it-f16.gguf).
+
+If the folder holds several projectors, the one whose name is most like
+the model's is used. To choose one yourself, or to load a model without
+it (it uses some memory), set "Vision projector" in the model's
+parameters (F3) to the file, or to "none", and reload the model.
+
+A projector must belong to the model: one for another model doesn't
+load, and chat_killer says so ("it may be for another model"). The
+model still works then, without images.
+
+Ollama models: Ollama handles vision models itself (e.g. "ollama pull
+gemma3"); chat_killer sends it the images. With a model that can't see
+images, Ollama ignores them or reports an error.
+
+ATTACHING IMAGES
+
+  * Drop an image file on the window (or paste its path), or
+  * type  /image <file>  (several files are fine, separated by spaces;
+    quote names with spaces).
+
+The image doesn't go out at once: it waits for your next message, and
+the input line shows it:
+
+    [#main +1 image] type a message to go with the image, or just press Enter
+
+Write your question and press Enter, or press Enter on an empty line to
+send the image alone. /image lists the waiting images, and /image clear
+drops them.
+
+In the chat, the image appears by name and size:
+
+    <you> [image: screenshot.png · 214.3 KB]
+          what does this error mean?
+
+PNG, JPEG, GIF and BMP files of up to 20 MB work. WebP isn't supported:
+convert it to PNG first (e.g. "convert pic.webp pic.png").
+
+When you attach an image while a model that can't see images is loaded,
+chat_killer warns you. If you send it anyway, the model is told that an
+image was there that it can't see.
+
+WHERE IMAGES ARE KEPT
+
+An attached image is copied into the chat's own folder (section 17):
+
+    ~/.local/share/chat_killer/images/<chat id>/
+
+so the chat still has it if the original file is moved or deleted. The
+copies are deleted together with the chat.
+
+IMAGES AND THE CONTEXT WINDOW
+
+An image takes up tokens in the context window like text does: from a
+few dozen up to a few thousand, depending on the model and the size of
+the picture (models such as Qwen-VL use more tokens for bigger
+pictures). chat_killer measures how many the model actually uses and
+counts that when it fits the chat into the context window, so older
+messages with images are left out or summarised like any other.
+Summaries mention the images by name only.
+
+Reading an image takes a moment the first time; while the chat
+continues, the image stays in the model's memory and isn't read again.
+
+IMAGES IN AGENT CHATS
+
+With a model that can see images, an agent chat (section 22) has one
+more tool, view_image. With it, the agent can look at image files in the
+workspace: a screenshot of a bug, a diagram, a chart a program made.
+Images in @sources/ work too. Like reading files, it runs without
+asking (unless /permissions ask is set). The images you attach go to
+the agent like in any chat.
 
 ================================================================================
                                end of manual

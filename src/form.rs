@@ -484,6 +484,13 @@ pub fn params_fields(p: &ModelParams) -> Vec<Field> {
             ),
             "Memory format of the context. q8_0 halves its memory, nearly lossless; q4_0 quarters it. GGUF only. [reload]",
         ),
+        Field::new(
+            "mmproj",
+            "Vision projector",
+            &p.mmproj,
+            Kind::Text,
+            "The mmproj GGUF file that lets the model see images. Empty = look for one next to the model; none = no images. GGUF only. [reload]",
+        ),
     ]
 }
 
@@ -521,8 +528,10 @@ pub fn params_from(f: &Form) -> ModelParams {
         threads: f.int("threads"),
         thinking: f.get("thinking").to_string(),
         kv_cache: f.get("kv_cache").to_string(),
+        mmproj: f.get("mmproj").trim().to_string(),
         bytes_per_token: 0.0,
         reply_room: 0,
+        image_tokens: 0,
     }
 }
 
