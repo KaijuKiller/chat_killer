@@ -612,7 +612,7 @@ pub fn settings_fields(s: &ServerSettings, gpus: &[GpuInfo], locked: bool) -> Ve
                     .map(|n| (n.to_string(), n.to_string()))
                     .collect(),
             ),
-            "←/→ or Enter to change; the preview is live. entropy is the default red and black.",
+            "←/→ or Enter to change; the preview is live. entropy is the default red and black; the bright themes use the Entropy_OS style guide's colours; system follows the desktop.",
         ),
         Field::new(
             "startup_timeout_secs",

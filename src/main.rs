@@ -19,6 +19,7 @@ mod session;
 #[cfg(feature = "agent")]
 mod sources;
 mod theme;
+mod palette;
 mod ui;
 mod util;
 
@@ -421,8 +422,12 @@ fn main() -> ExitCode {
 fn run(terminal: &mut Term, app: &mut App) -> io::Result<()> {
     let mut dirty = true;
     let mut last_tick = Instant::now();
+    palette::listen();
     while !app.should_quit {
         if app.drain_backend() {
+            dirty = true;
+        }
+        if palette::reload_if_asked() {
             dirty = true;
         }
         if last_tick.elapsed() >= TICK {

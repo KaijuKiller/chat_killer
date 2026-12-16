@@ -4269,8 +4269,10 @@ impl App {
                         "theme: {} — available: {list}",
                         self.cfg.server.theme
                     ));
-                } else if crate::theme::set(arg) {
-                    self.cfg.server.theme = crate::theme::th().name.to_string();
+                } else if let Some(name) = crate::theme::canonical(arg)
+                    && crate::theme::set(name)
+                {
+                    self.cfg.server.theme = name.to_string();
                     self.save_config();
                     self.set_flash(format!("theme set to {}", self.cfg.server.theme));
                 } else {
