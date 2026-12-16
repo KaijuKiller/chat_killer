@@ -5,7 +5,7 @@
 # share your settings, models and chats.
 
 pkgname=chat_killer-agent
-pkgver=0.7.1
+pkgver=0.7.2
 pkgrel=1
 pkgdesc='chat_killer with agent chats: local models that read and edit files and run sandboxed commands in a workspace (prebuilt; all CPUs + Vulkan)'
 arch=('x86_64' 'aarch64')
@@ -23,8 +23,8 @@ optdepends=(
 options=('!strip' '!debug')
 source_x86_64=("chat_killer-agent-$pkgver-x86_64-files.tar.gz::$url/releases/download/v$pkgver/chat_killer-agent-$pkgver-x86_64-files.tar.gz")
 source_aarch64=("chat_killer-agent-$pkgver-aarch64-files.tar.gz::$url/releases/download/v$pkgver/chat_killer-agent-$pkgver-aarch64-files.tar.gz")
-sha256sums_x86_64=('457b9ae2f1db0f024ca1812ff561e7bc634dec056a83e447f72f9e2a470ebfec')
-sha256sums_aarch64=('f072189edbc2da16e6c3afe85ba331c01acd916dc28255f2656a3d874aa36b42')
+sha256sums_x86_64=('6ca0e383b77b35c2dc6a94321c12641992004c94cddcbdca4c37a7d77ed274bb')
+sha256sums_aarch64=('9d0cf30c0413553b37bc3c9f5b802a2463bfbaf4473cbdfe8f4373aa6dc52579')
 
 package() {
   cd "chat_killer-agent-$pkgver-$CARCH"

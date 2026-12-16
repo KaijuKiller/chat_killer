@@ -2098,7 +2098,7 @@ const AGENT_HELP: &[(&str, &str)] = &[
         "/permissions ask|auto",
         "ask before every tool, or let read-only tools run",
     ),
-    ("/steps <1-100>", "tool steps allowed per message"),
+    ("/steps <1-500>", "tool steps allowed per message"),
     (
         "approval window",
         "y allow · a always · n deny · ↑↓ PgUp/PgDn scroll the diff",
