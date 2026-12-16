@@ -3,7 +3,8 @@
 An IRC-style terminal chat client for local LLMs. It is **one self-contained program**:
 llama.cpp is built in, so GGUF models run inside chat_killer itself, with no separate
 server to install or manage. It also works with **Ollama** models. The default colour
-theme, *entropy*, is red on black with square corners; five others are built in.
+theme, *entropy*, is red on black with square corners; twelve others are built in, plus a
+*system* theme that follows the Entropy_OS desktop palette.
 
 ![chat_killer: an IRC-style chat with a local model, sessions and models in the sidebar](docs/screenshots/chat.png)
 
@@ -69,8 +70,10 @@ report anything that looks wrong.
 - **Model nicknames.** Set one in the parameter menu, or with `/name Rosie` while the
   model is loaded. The nickname is saved with the model. It appears in the chat, top bar
   and sidebar in every session, and the model is told its name in its system prompt.
-- **Colour themes**: entropy (default), emerald, cobalt, amber, amethyst and mono. Pick one
-  in Settings (F2) with a live preview, or use `/theme <name>`.
+- **Colour themes**: entropy (default), emerald, cobalt, amber, amethyst and mono, each also
+  in a *bright* version in the Entropy_OS style guide's colours, plus *system*, which reads
+  the desktop's `palette.toml` and recolours live on SIGUSR1. Pick one in Settings (F2) with
+  a live preview, or use `/theme <name>` (e.g. `/theme entropy bright`).
 - **Left sidebar** with the session list (each session is a saved chat log) and your saved
   models. Navigate with the keyboard or mouse. `/export` writes an irssi-style `.log` file.
 - **Numbered sessions.** Alt+1…9 and Alt+0 jump to the first ten, `/go 12` or `/go name` to
@@ -206,9 +209,10 @@ files. The recipe that builds the package from source instead is `packaging/arch
 
 ## Themes
 
-Six colour themes, switched in Settings (F2) or with `/theme`:
+Six colours, each in a plain and a *bright* version, plus *system* (the Entropy_OS desktop
+palette). Switch in Settings (F2) or with `/theme`:
 
-![The six themes: entropy, emerald, cobalt, amber, amethyst and mono](docs/screenshots/themes.png)
+![The themes: entropy, emerald, cobalt, amber, amethyst and mono, plain and bright](docs/screenshots/themes.png)
 
 ## Keys
 | Key | Action |

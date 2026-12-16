@@ -53,8 +53,8 @@ that run on your own computer. Its look and feel are modelled on classic
 IRC clients such as irssi: a topic bar at the top, a channel list on the
 left, timestamped "<nick> message" lines, a status bar, and a one-line input
 prompt at the bottom. The default colour theme, "entropy", is red on a warm
-near-black; five other themes are built in. All frames have square
-corners.
+near-black; twelve other themes are built in, plus "system", which
+follows the Entropy_OS desktop palette. All frames have square corners.
 
 chat_killer is ONE SELF-CONTAINED PROGRAM. The llama.cpp inference engine
 is compiled into it, so there is no separate model server to install,
@@ -90,7 +90,7 @@ Main features:
     is told its own name.
   * Multiple chat sessions ("channels"), each saved automatically to disk.
   * A sidebar for moving between sessions and reloading saved models.
-  * A settings menu with six colour themes (live preview).
+  * A settings menu with thirteen colour themes (live preview).
   * Highlighting and copying text with the mouse.
   * A separate program, chat_killer-agent, whose "agent chats" let the
     model read files in a folder you choose (section 22).
@@ -854,12 +854,14 @@ estimate then uses that model's own ratio, with a 15% margin.
 
 SUMMARISING
 
-With "summarise", before a reply chat_killer checks how full the chat
-would make the room in the context window (the same estimate as above).
-Once it passes "Summarise at" (default 80%), the loaded model first
-writes a summary of the older messages:
+With "summarise", before a reply chat_killer checks how much of the
+context window the chat takes up (system prompt included, the same
+estimate as above). "Summarise at" (default 80%) is a share of the WHOLE
+window: the chat may fill that much, and the rest is kept for the reply.
+Once the chat passes it, the loaded model first writes a summary of the
+older messages:
 
-    -*- the chat is getting too big for the context window — Qwen is
+    -*- the chat takes up 82% of the context window — Qwen is
         summarising 34 older messages first (Esc stops)
     -*- summarised 34 older messages (~9.1k → ~420 tokens) — /summary
         shows it
@@ -1212,8 +1214,10 @@ parameter menu (section 12).
       Default: trim
 
   Summarise at (%)
-      With summarise: how full the room in the context window may get
-      before the older messages are summarised. 50 to 95.
+      With summarise: how much of the whole context window the chat
+      may fill before the older messages are summarised. The rest is
+      kept for the reply (a reply that runs longer is carried on as
+      usual). 50 to 95.
       Default: 80
 
   Agent panel  (chat_killer-agent only)
@@ -1239,22 +1243,51 @@ APPLYING CHANGES
 
 COLOUR THEMES
 
-  Every theme shares the same warm near-black background and text
-  colours and changes the accent colours (bars, borders, nicks,
-  highlights and code blocks):
+  Each colour comes in two versions. The plain one has the warm
+  near-black background and soft accents chat_killer has always had;
+  the "bright" one uses the Entropy_OS style guide's colours: a deeper
+  background, stronger accents and higher-contrast bars.
 
-    entropy    red on black (the default;
-               "crimson", the old name, still works)
-    emerald    green
-    cobalt     blue
-    amber      orange
-    amethyst   purple
-    mono       greys only
+    entropy    entropy bright     red (entropy is the default;
+                                  "crimson", the old name, still works)
+    emerald    emerald bright     green
+    cobalt     cobalt bright      blue
+    amber      amber bright       orange
+    amethyst   amethyst bright    purple
+    mono       mono bright        greys only
+    system                        the Entropy_OS desktop palette
 
   Besides the Settings menu, you can use the command:
 
-    /theme            show the current theme and list them all
-    /theme cobalt     switch to cobalt and save it
+    /theme                  show the current theme and list them all
+    /theme cobalt           switch to cobalt and save it
+    /theme entropy bright   two words are fine ("entropy-bright" too)
+
+THE SYSTEM THEME
+
+  "system" takes its colours from the desktop's palette file, the first
+  of these that exists:
+
+    $XDG_CONFIG_HOME/entropy/palette.toml   (normally ~/.config/...)
+    /etc/entropy/theme/palette.toml
+
+  It reads these keys, as "#rrggbb" values; any that are missing take
+  the entropy bright colours, and with no file at all the theme looks
+  like entropy:
+
+    [bg]      base, line
+    [fg]      primary, secondary, muted
+    [red]     primary, bright, mid, dim, deep
+    [status]  ok, error
+
+  When the desktop changes its palette it sends SIGUSR1, and chat_killer
+  recolours at once; you can do the same by hand:
+
+    pkill -USR1 chat_killer
+
+  While it uses the system theme, chat_killer adds its name to
+  ~/.config/entropy/themed-apps (only if the entropy folder exists) so
+  the desktop knows to signal it.
 
   The theme is saved in config.json and used every time chat_killer
   starts.
